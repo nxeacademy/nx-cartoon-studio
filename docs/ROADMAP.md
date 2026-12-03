@@ -833,4 +833,10 @@ fix. `verify11.js` is the companion proof for the fixed build.
   verify 5/5, all export verifiers green, all-views sweep clean.
   The eyelid fix restarted the count, per the rule.
 - **Cycle 1 — recorded below on the final tree.**
-- **Cycle 2 — recorded below on the final tree.**
+- **Cycle 2 — CLEAN (final committed tree, fa45554):** 415/415 unit
+  tests, TS build clean, all 10 export verifiers green, Electron
+  verify11 14/14 PASS, all-views sweep 0 errors, screenshots reviewed.
+  Two consecutive clean cycles — pass complete per the rule. (Between
+  the cycles the only changes were the D3 geometry fix + its test /
+  verifier expectation updates and the version/docs — all re-verified
+  in Cycle 2.)

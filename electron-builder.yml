@@ -1,0 +1,33 @@
+appId: com.nexacademy.nxcartoonstudio
+productName: NX Cartoon Studio
+copyright: Copyright © 2026 Nex Academy
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**
+  - package.json
+extraResources:
+  - from: node_modules/ffmpeg-static
+    to: ffmpeg-static
+    filter: ["**/*"]
+  - from: node_modules/ffprobe-static
+    to: ffprobe-static
+    filter: ["**/*"]
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: portable
+      arch: [x64]
+  artifactName: ${productName}-${version}-${arch}.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: NX Cartoon Studio
+  artifactName: NX-Cartoon-Studio-Setup-${version}.exe
+portable:
+  artifactName: NX-Cartoon-Studio-Portable-${version}.exe
+publish: null

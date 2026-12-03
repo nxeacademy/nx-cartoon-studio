@@ -1,0 +1,42 @@
+import { describe, it, expect } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { createEmptyProject, defaultProperties, type Clip } from '../src/shared/types';
+import { buildExportArgs } from '../src/main/exportGraph';
+
+function clip(partial: Partial<Clip>): Clip {
+  return { id: 'x', trackId: 'track-video', assetId: null, name: 'c', type: 'video', start: 0, duration: 3, in: 0, out: 3, properties: defaultProperties(), keyframes: [], ...partial };
+}
+
+describe('buildExportArgs', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-test-'));
+  it('builds a concat graph for two video clips plus audio and text', () => {
+    const p = createEmptyProject();
+    p.assets = [
+      { id: 'v1', name: 'a.mp4', kind: 'video', sourcePath: '/tmp/a.mp4', storedPath: '', duration: 3, width: 640, height: 360, sizeBytes: 1, thumbnail: null, mime: 'mp4' },
+      { id: 'v2', name: 'b.mp4', kind: 'video', sourcePath: '/tmp/b.mp4', storedPath: '', duration: 3, width: 640, height: 360, sizeBytes: 1, thumbnail: null, mime: 'mp4' },
+      { id: 'au', name: 't.mp3', kind: 'audio', sourcePath: '/tmp/t.mp3', storedPath: '', duration: 6, width: 0, height: 0, sizeBytes: 1, thumbnail: null, mime: 'mp3' },
+    ];
+    p.clips = [
+      clip({ id: '1', assetId: 'v1', start: 0 }),
+      clip({ id: '2', assetId: 'v2', start: 3 }),
+      clip({ id: '3', trackId: 'track-audio', assetId: 'au', type: 'audio', duration: 6, out: 6 }),
+      clip({ id: '4', trackId: 'track-text', type: 'text', duration: 6, out: 6, properties: defaultProperties({ text: 'Hello' }) }),
+    ];
+    const { args } = buildExportArgs(p, { format: 'MP4', width: 1280, height: 720, fps: 30, quality: 'High', outputPath: '/tmp/out.mp4' }, tmp, () => true);
+    const joined = args.join(' ');
+    expect(joined).toContain('concat=n=2');
+    expect(joined).toContain('drawtext');
+    expect(joined).toContain('libx264');
+    expect(joined).toContain('aac');
+    expect(args[args.length - 1]).toBe('/tmp/out.mp4');
+  });
+  it('falls back to a color background + silent audio when the timeline has no media', () => {
+    const p = createEmptyProject();
+    const { args } = buildExportArgs(p, { format: 'MP4', width: 640, height: 360, fps: 30, quality: 'Medium', outputPath: '/tmp/o.mp4' }, tmp, () => true);
+    const joined = args.join(' ');
+    expect(joined).toContain('color=c=0x141038');
+    expect(joined).toContain('anullsrc');
+  });
+});

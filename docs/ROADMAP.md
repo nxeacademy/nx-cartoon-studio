@@ -1,0 +1,50 @@
+# NX Cartoon Studio — Roadmap & Task List
+
+## Phase 1 — Foundation ✅ (this build)
+- [x] Electron + React + TS + Vite + Tailwind + Zustand scaffold
+- [x] Secure main/preload (contextIsolation, no nodeIntegration, validated IPC)
+- [x] App shell matching reference UI (top nav, icon rail, dark design tokens)
+- [x] Routed views for all nav items; later-phase modules behind feature flags
+- [x] Custom-generated icon set (51 PNGs in src/assets/icons) wired across the whole UI
+- [x] electron-builder NSIS + portable config
+
+## Phase 2 — Project Engine ✅ (this build)
+- [x] Typed Project/Clip/Track/Asset model
+- [x] .nxcs ZIP save/open (project.json + assets), exact timeline restore
+- [x] Recent-projects index (JSON — see ARCHITECTURE.md), 30s autosave + recovery prompt
+- [x] Media import (dialog + drag-drop), extension validation, ffprobe metadata, video thumbnails
+- [x] Media library search + All/Video/Image/Audio filters
+
+## Phase 3 — Video Engine (core) ✅ (this build)
+- [x] 5-track timeline: drag move, edge trim, split at playhead, delete, duplicate, copy/paste
+- [x] Undo/redo, snapping, zoom, playhead scrub, track lock/visibility
+- [x] Preview: video/image/text compositing synced to playhead, playback controls, timecode,
+      aspect + resolution selectors, fullscreen
+- [x] Properties panel: transform, opacity, volume, text editing — live in preview
+- [x] FFmpeg export (concat + drawtext + audio mix), progress IPC, cancel, ffprobe validation
+- [x] NVIDIA panel: safeStorage key, real /models connection test, honest status
+- [x] AI Auto Edit: blocked honestly without a key; real scene-plan generation with a key
+
+## Phase 4 — Character Engine ⬜ (feature flag: characterStudio)
+Character editor, turnaround views, expressions, identity profiles, layer separation.
+
+## Phase 5 — Animation Engine ✅ (delivered as src/features/animation, integrated)
+Keyframe engine, motion presets (idle/walk/run/jump/sit/stand/gestures/expressions),
+facial system with automatic blinking, Bangla+English lip-sync — 138 module tests pass.
+Wired into the Animation Studio view and the timeline Character track (editable keyframes).
+
+## Phase 6 — NVIDIA AI (full) 🔶 partial
+Done: key management, model/base-URL config, connection test, scene-plan generation.
+Todo: per-task model configs, usage/token history, streaming, model discovery UI.
+
+## Phase 7 — Auto Edit (full) ⬜
+Scene-duration planning, asset auto-assignment, camera moves, music/SFX placement.
+
+## Phase 8 — Advanced Studio ⬜ (feature flags: sceneBuilder3d, documentaryMode, audioStudioAdvanced, templatesMarketplace)
+Babylon.js 3D viewport, documentary mode, advanced effects/audio, template library.
+
+## Phase 9 — Optimization ⬜
+Proxy preview resolutions, cache management, performance dashboard expansion, crash testing.
+
+## Phase 10 — Release ⬜
+Windows regression pass, NSIS + portable build on Windows, docs/manual, sample project.

@@ -1,0 +1,33 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+const api = {
+  platform: process.platform,
+  projectNew: () => ipcRenderer.invoke('project:new'),
+  projectSave: (project: unknown, saveAs: boolean) => ipcRenderer.invoke('project:save', project, saveAs),
+  projectOpen: () => ipcRenderer.invoke('project:open'),
+  projectAutosave: (project: unknown) => ipcRenderer.invoke('project:autosave', project),
+  projectRecovery: () => ipcRenderer.invoke('project:recovery'),
+  projectClearRecovery: () => ipcRenderer.invoke('project:clear-recovery'),
+  recentList: () => ipcRenderer.invoke('recent:list'),
+  mediaPick: () => ipcRenderer.invoke('media:pick'),
+  mediaImportPaths: (paths: string[]) => ipcRenderer.invoke('media:import-paths', paths),
+  mediaProbe: (p: string) => ipcRenderer.invoke('media:probe', p),
+  fileUrl: (p: string) => ipcRenderer.invoke('media:file-url', p),
+  aiGetSettings: () => ipcRenderer.invoke('ai:get-settings'),
+  aiSaveSettings: (s: unknown, key?: string) => ipcRenderer.invoke('ai:save-settings', s, key),
+  aiTest: () => ipcRenderer.invoke('ai:test-connection'),
+  aiGeneratePlan: (idea: string, style: string) => ipcRenderer.invoke('ai:generate-plan', idea, style),
+  exportStart: (project: unknown, opts: unknown) => ipcRenderer.invoke('export:start', project, opts),
+  exportCancel: () => ipcRenderer.invoke('export:cancel'),
+  exportPickOutput: (name: string) => ipcRenderer.invoke('export:pick-output', name),
+  shellOpenFolder: (p: string) => ipcRenderer.invoke('shell:open-folder', p),
+  perfStats: () => ipcRenderer.invoke('perf:stats'),
+  onExportProgress: (cb: (p: unknown) => void) => {
+    const handler = (_e: unknown, p: unknown) => cb(p);
+    ipcRenderer.on('export:progress', handler as never);
+    return () => ipcRenderer.removeListener('export:progress', handler as never);
+  },
+};
+
+contextBridge.exposeInMainWorld('nx', api);
+export type NxApi = typeof api;

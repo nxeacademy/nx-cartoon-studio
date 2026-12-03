@@ -1,0 +1,172 @@
+import { create } from 'zustand';
+import type { Asset, Clip, Project } from '@shared/types';
+import { createEmptyProject, defaultProperties, uid } from '@shared/types';
+import { History, clampTrim, moveClip, splitClip } from '@shared/timeline';
+import { bridge } from './bridge';
+
+export type ViewKey = 'home' | 'ai-director' | 'characters' | 'animation' | 'scenes' | 'editor' | 'audio' | 'assets' | 'templates' | 'export' | 'nvidia' | 'settings';
+
+interface State {
+  view: ViewKey;
+  project: Project;
+  selectedClipId: string | null;
+  clipboard: Clip | null;
+  playhead: number;
+  playing: boolean;
+  pxPerSec: number;
+  dirty: boolean;
+  notice: string | null;
+  canUndo: boolean; canRedo: boolean;
+  setView(v: ViewKey): void;
+  setNotice(n: string | null): void;
+  loadProject(p: Project): void;
+  newProject(): void;
+  renameProject(name: string): void;
+  setProjectSettings(patch: Partial<Project>): void;
+  addAssets(assets: Asset[]): void;
+  addClipFromAsset(asset: Asset): void;
+  addTextClip(): void;
+  updateClip(id: string, patch: Partial<Clip>, commit?: boolean): void;
+  updateClipProps(id: string, patch: Partial<Clip['properties']>): void;
+  moveClipTo(id: string, start: number, commit?: boolean): void;
+  trimClipTo(id: string, edge: 'start' | 'end', time: number, commit?: boolean): void;
+  splitAtPlayhead(): void;
+  deleteSelected(): void;
+  duplicateSelected(): void;
+  copySelected(): void;
+  paste(): void;
+  select(id: string | null): void;
+  toggleTrack(id: string, field: 'locked' | 'visible' | 'muted'): void;
+  setPlayhead(t: number): void;
+  setPlaying(b: boolean): void;
+  setZoom(px: number): void;
+  undo(): void; redo(): void;
+}
+
+const history = new History<Project>(100);
+const snapshot = (p: Project): Project => JSON.parse(JSON.stringify(p)) as Project;
+
+export const useStore = create<State>((set, get) => {
+  const commit = (p: Project) => {
+    history.push(snapshot(get().project));
+    set({ project: { ...p, updatedAt: new Date().toISOString() }, dirty: true, canUndo: history.canUndo, canRedo: history.canRedo });
+  };
+  return {
+    view: 'editor',
+    project: createEmptyProject('MyCartoonProject'),
+    selectedClipId: null, clipboard: null, playhead: 0, playing: false, pxPerSec: 28,
+    dirty: false, notice: null, canUndo: false, canRedo: false,
+    setView: v => set({ view: v }),
+    setNotice: n => set({ notice: n }),
+    loadProject: p => { history.clear(); set({ project: p, selectedClipId: null, playhead: 0, dirty: false, canUndo: false, canRedo: false }); },
+    newProject: () => { history.clear(); set({ project: createEmptyProject('Untitled Project'), selectedClipId: null, playhead: 0, dirty: false, canUndo: false, canRedo: false }); },
+    renameProject: name => commit({ ...get().project, name }),
+    setProjectSettings: patch => commit({ ...get().project, ...patch }),
+    addAssets: assets => commit({ ...get().project, assets: [...get().project.assets, ...assets] }),
+    addClipFromAsset: asset => {
+      const p = get().project;
+      const trackKind = asset.kind === 'video' ? 'video' : asset.kind === 'audio' ? 'audio' : asset.kind === 'image' ? 'video' : 'video';
+      const track = p.tracks.find(t => t.kind === trackKind) || p.tracks[0];
+      const end = p.clips.filter(c => c.trackId === track.id).reduce((m, c) => Math.max(m, c.start + c.duration), 0);
+      const dur = asset.duration > 0 ? asset.duration : 5;
+      const clip: Clip = {
+        id: uid(), trackId: track.id, assetId: asset.id, name: asset.name,
+        type: asset.kind === 'model' ? 'character' : (asset.kind as Clip['type']),
+        start: end, duration: dur, in: 0, out: dur,
+        properties: defaultProperties(), keyframes: [],
+      };
+      commit({ ...p, clips: [...p.clips, clip] });
+      set({ selectedClipId: clip.id });
+    },
+    addTextClip: () => {
+      const p = get().project;
+      const track = p.tracks.find(t => t.kind === 'text')!;
+      const clip: Clip = {
+        id: uid(), trackId: track.id, assetId: null, name: 'Text', type: 'text',
+        start: get().playhead, duration: 4, in: 0, out: 4,
+        properties: defaultProperties({ text: 'Best Friends Forever!', fontSize: 56 }), keyframes: [],
+      };
+      commit({ ...p, clips: [...p.clips, clip] });
+      set({ selectedClipId: clip.id });
+    },
+    updateClip: (id, patch, doCommit = true) => {
+      const p = get().project;
+      const next = { ...p, clips: p.clips.map(c => c.id === id ? { ...c, ...patch } : c) };
+      if (doCommit) commit(next); else set({ project: next, dirty: true });
+    },
+    updateClipProps: (id, patch) => {
+      const p = get().project;
+      commit({ ...p, clips: p.clips.map(c => c.id === id ? { ...c, properties: { ...c.properties, ...patch } } : c) });
+    },
+    moveClipTo: (id, start, doCommit = true) => {
+      const p = get().project;
+      const clip = p.clips.find(c => c.id === id); if (!clip) return;
+      const next = { ...p, clips: p.clips.map(c => c.id === id ? moveClip(c, start) : c) };
+      if (doCommit) commit(next); else set({ project: next, dirty: true });
+    },
+    trimClipTo: (id, edge, time, doCommit = true) => {
+      const p = get().project;
+      const clip = p.clips.find(c => c.id === id); if (!clip) return;
+      const asset = p.assets.find(a => a.id === clip.assetId);
+      const trimmed = clampTrim(clip, edge, time, asset?.duration || 0);
+      const next = { ...p, clips: p.clips.map(c => c.id === id ? trimmed : c) };
+      if (doCommit) commit(next); else set({ project: next, dirty: true });
+    },
+    splitAtPlayhead: () => {
+      const { project: p, selectedClipId, playhead } = get();
+      const target = p.clips.find(c => c.id === selectedClipId && playhead > c.start && playhead < c.start + c.duration)
+        || p.clips.find(c => playhead > c.start && playhead < c.start + c.duration);
+      if (!target) { set({ notice: 'Place the playhead inside a clip to split it.' }); return; }
+      const pair = splitClip(target, playhead);
+      if (!pair) return;
+      commit({ ...p, clips: p.clips.flatMap(c => c.id === target.id ? pair : [c]) });
+      set({ selectedClipId: pair[1].id, notice: `Split "${target.name}" at ${playhead.toFixed(2)}s` });
+    },
+    deleteSelected: () => {
+      const { project: p, selectedClipId } = get(); if (!selectedClipId) return;
+      commit({ ...p, clips: p.clips.filter(c => c.id !== selectedClipId) });
+      set({ selectedClipId: null });
+    },
+    duplicateSelected: () => {
+      const { project: p, selectedClipId } = get();
+      const clip = p.clips.find(c => c.id === selectedClipId); if (!clip) return;
+      const copy: Clip = { ...clip, id: uid(), start: clip.start + clip.duration, keyframes: clip.keyframes.map(k => ({ ...k, id: uid() })) };
+      commit({ ...p, clips: [...p.clips, copy] });
+      set({ selectedClipId: copy.id });
+    },
+    copySelected: () => {
+      const clip = get().project.clips.find(c => c.id === get().selectedClipId);
+      if (clip) set({ clipboard: snapshot(clip as unknown as Project) as unknown as Clip, notice: `Copied "${clip.name}"` });
+    },
+    paste: () => {
+      const { project: p, clipboard, playhead } = get(); if (!clipboard) return;
+      const copy: Clip = { ...clipboard, id: uid(), start: playhead };
+      commit({ ...p, clips: [...p.clips, copy] });
+      set({ selectedClipId: copy.id });
+    },
+    select: id => set({ selectedClipId: id }),
+    toggleTrack: (id, field) => {
+      const p = get().project;
+      commit({ ...p, tracks: p.tracks.map(t => t.id === id ? { ...t, [field]: !t[field] } : t) });
+    },
+    setPlayhead: t => set({ playhead: Math.max(0, t) }),
+    setPlaying: b => set({ playing: b }),
+    setZoom: px => set({ pxPerSec: Math.min(120, Math.max(6, px)) }),
+    undo: () => {
+      const prev = history.undo(snapshot(get().project));
+      if (prev) set({ project: prev, dirty: true, canUndo: history.canUndo, canRedo: history.canRedo });
+    },
+    redo: () => {
+      const next = history.redo(snapshot(get().project));
+      if (next) set({ project: next, dirty: true, canUndo: history.canUndo, canRedo: history.canRedo });
+    },
+  };
+});
+
+// Autosave recovery every 30s when dirty
+if (typeof window !== 'undefined') {
+  setInterval(() => {
+    const s = useStore.getState();
+    if (s.dirty) void bridge().projectAutosave(s.project);
+  }, 30000);
+}

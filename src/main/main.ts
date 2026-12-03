@@ -38,13 +38,16 @@ function pushRecent(p: Project) {
 // ---------- AI settings + secure key ----------
 const defaultAi = (): AiSettings => ({
   baseUrl: 'https://integrate.api.nvidia.com/v1',
-  model: 'nvidia/llama-3.3-nemotron-super-49b-v1',
+  model: 'meta/llama-3.3-70b-instruct',
   hasKey: fs.existsSync(keyFile()),
   toggles: { autoScript: true, autoCharacters: true, autoScenes: true, autoAnimation: false, autoEdit: true },
   lastTest: null, timeoutMs: 30000, retries: 2,
 });
 function loadAiSettings(): AiSettings {
   const s = readJson<AiSettings>(settingsFile(), defaultAi());
+  // 'nvidia/llama-3.3-nemotron-super-49b-v1' reached end of life (HTTP 410 from the
+  // provider) — migrate saved settings that still point at it to the live default.
+  if (s.model === 'nvidia/llama-3.3-nemotron-super-49b-v1') s.model = defaultAi().model;
   s.hasKey = fs.existsSync(keyFile());
   return s;
 }

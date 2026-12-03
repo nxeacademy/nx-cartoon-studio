@@ -208,6 +208,9 @@ export function buildExportArgs(
   let inputCount = 0;
 
   /* ---------- video: per-clip chains ---------- */
+  // The video sequence is the export's master duration: audio is padded
+  // with silence / trimmed to exactly this length (see the audio block).
+  let seqDur = totalDur;
   if (videoClips.length === 0) {
     args.push('-f', 'lavfi', '-i', `color=c=0x141038:s=${W}x${H}:r=${opts.fps}:d=${totalDur}`);
     inputCount = 1;
@@ -236,9 +239,16 @@ export function buildExportArgs(
         chain.push('format=yuva420p', `chromakey=${fx.chromaKey.color.replace('#', '0x')}:similarity=${trimNum(sim)}:blend=0.1`);
         filters.push(`[${i}:v]${chain.join(',')}[ck${i}]`);
         filters.push(`color=c=black:s=${W}x${H}:r=${opts.fps}:d=${trimNum(effectiveDuration(clip))}[bg${i}]`);
-        filters.push(`[bg${i}][ck${i}]overlay=format=auto,format=yuv420p[v${i}]`);
+        filters.push(`[bg${i}][ck${i}]overlay=format=auto,format=yuv420p,settb=AVTB[v${i}]`);
       } else {
-        chain.push('format=yuv420p');
+        // settb=AVTB on EVERY segment: xfade refuses to configure when its
+        // two inputs carry different timebases, and concat re-bases its
+        // output to AVTB (1/1000000) while a fresh segment keeps the fps
+        // filter's 1/fps — so a transition on any junction AFTER a concat
+        // junction failed with "timebase do not match" (Phase 10 golden
+        // path find; the Phase 8 two-clip proof never hit it because its
+        // only junction was a direct segment→segment xfade).
+        chain.push('format=yuv420p', 'settb=AVTB');
         filters.push(`[${i}:v]${chain.join(',')}[v${i}]`);
       }
     });
@@ -263,6 +273,7 @@ export function buildExportArgs(
     // The assembled sequence is always labelled [vcat] (the label the
     // drawtext chain and older graph consumers expect).
     if (accLabel !== '[vcat]') filters.push(`${accLabel}null[vcat]`);
+    seqDur = accDur;
   }
 
   /* ---------- characters: overlay layers baked from the preview sampling (Phase 9) ---------- */
@@ -343,8 +354,9 @@ export function buildExportArgs(
   /* ---------- audio: every clip mixed (Phase 8) ---------- */
   const fmt = (opts.format || 'MP4').toUpperCase();
   const isGif = fmt === 'GIF';
+  const isPngSeq = fmt === 'PNG';
   let aLabel: string | null = null;
-  if (!isGif) {
+  if (!isGif && !isPngSeq) {
     const master = Math.min(1.5, Math.max(0, num(project.settings.masterVolume, 1)));
     const mixed: string[] = [];
     audioClips.forEach((clip, j) => {
@@ -372,17 +384,23 @@ export function buildExportArgs(
       filters.push(`[${idx}:a]${chain.join(',')}[a${j}]`);
       mixed.push(`[a${j}]`);
     });
+    // The mix is padded with silence and trimmed to the VIDEO duration.
+    // Until Phase 10 the output args carried `-shortest`, which truncated
+    // the whole export to the AUDIO length whenever the music/ narration
+    // ended before the video (golden-path find: a 39.5 s timeline with
+    // 24 s of music exported as a 24.0 s MP4). The video is the master.
+    const padToSeq = `apad,atrim=0:${trimNum(seqDur)}`;
     if (mixed.length === 1) {
-      filters.push(`${mixed[0]}${master !== 1 ? `volume=${trimNum(master)},` : ''}anull[aout]`);
+      filters.push(`${mixed[0]}${master !== 1 ? `volume=${trimNum(master)},` : ''}${padToSeq}[aout]`);
       aLabel = '[aout]';
     } else if (mixed.length > 1) {
-      filters.push(`${mixed.join('')}amix=inputs=${mixed.length}:duration=longest:normalize=0${master !== 1 ? `,volume=${trimNum(master)}` : ''}[aout]`);
+      filters.push(`${mixed.join('')}amix=inputs=${mixed.length}:duration=longest:normalize=0${master !== 1 ? `,volume=${trimNum(master)}` : ''},${padToSeq}[aout]`);
       aLabel = '[aout]';
     }
     if (!aLabel) {
       const idx = inputCount++;
       args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
-      filters.push(`[${idx}:a]atrim=0:${totalDur}[aout]`);
+      filters.push(`[${idx}:a]atrim=0:${trimNum(seqDur)}[aout]`);
       aLabel = '[aout]';
     }
   }
@@ -390,22 +408,27 @@ export function buildExportArgs(
   const crf = opts.quality === 'High' ? '18' : opts.quality === 'Medium' ? '23' : '28';
   const aBitrate = opts.audioBitrate || '160k';
   args.push('-filter_complex', filters.join(';'), '-map', '[vout]');
-  if (isGif) {
+  if (isPngSeq) {
+    // PNG image sequence: opts.outputPath is a frame PATTERN
+    // (…/frame-%04d.png) prepared by the caller — one PNG per frame at
+    // the export frame rate, no audio stream.
+    args.push('-r', String(opts.fps), opts.outputPath);
+  } else if (isGif) {
     // GIF: video only, no audio stream.
     args.push('-c:v', 'gif', '-r', String(opts.fps), opts.outputPath);
   } else if (fmt === 'WEBM') {
     const vp9Crf = opts.quality === 'High' ? '30' : opts.quality === 'Medium' ? '36' : '42';
     args.push('-map', aLabel!,
       '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', vp9Crf, '-deadline', 'good', '-cpu-used', '2', '-pix_fmt', 'yuv420p',
-      '-c:a', 'libopus', '-b:a', aBitrate, '-r', String(opts.fps), '-shortest', opts.outputPath);
+      '-c:a', 'libopus', '-b:a', aBitrate, '-r', String(opts.fps), opts.outputPath);
   } else if (fmt === 'MOV') {
     args.push('-map', aLabel!,
       '-c:v', 'libx264', '-crf', crf, '-preset', 'medium', '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac', '-b:a', aBitrate, '-r', String(opts.fps), '-movflags', '+faststart', '-shortest', opts.outputPath);
+      '-c:a', 'aac', '-b:a', aBitrate, '-r', String(opts.fps), '-movflags', '+faststart', opts.outputPath);
   } else {
     args.push('-map', aLabel!,
       '-c:v', 'libx264', '-crf', crf, '-preset', 'medium', '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac', '-b:a', aBitrate, '-r', String(opts.fps), '-shortest', opts.outputPath);
+      '-c:a', 'aac', '-b:a', aBitrate, '-r', String(opts.fps), opts.outputPath);
   }
   return { args, cleanup };
 }

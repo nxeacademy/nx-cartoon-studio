@@ -200,7 +200,17 @@ let currentExport: ChildProcess | null = null;
 
 async function runExport(win: { webContents: Electron.WebContents }, project: Project, opts: ExportOptions): Promise<{ ok: boolean; message: string; outputPath?: string; probe?: unknown }> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-export-'));
-  const built = buildExportArgs(project, opts, tmpDir);
+  // PNG image sequence: the user picks a base file name; frames land in a
+  // sibling "<name>-frames" folder as frame-0001.png, frame-0002.png, …
+  const isPngSeq = (opts.format || '').toUpperCase() === 'PNG';
+  let framesDir = '';
+  let runOpts = opts;
+  if (isPngSeq) {
+    framesDir = opts.outputPath.replace(/\.[^.\\/]+$/, '') + '-frames';
+    fs.mkdirSync(framesDir, { recursive: true });
+    runOpts = { ...opts, outputPath: path.join(framesDir, 'frame-%04d.png') };
+  }
+  const built = buildExportArgs(project, runOpts, tmpDir);
   const totalDur = Math.max(1, project.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 5));
   return new Promise(resolve => {
     const proc = spawn(ffmpegBin(), built.args);
@@ -219,6 +229,26 @@ async function runExport(win: { webContents: Electron.WebContents }, project: Pr
       currentExport = null;
       built.cleanup.forEach(f => { try { fs.unlinkSync(f); } catch { /* noop */ } });
       if (code !== 0) { resolve({ ok: false, message: `FFmpeg exited with code ${code}. ${errTail.slice(-600)}` }); return; }
+      if (isPngSeq) {
+        // Validate the sequence for real: at least one frame file, and the
+        // first frame must ffprobe as an image of the export size.
+        try {
+          const frames = fs.readdirSync(framesDir).filter(f => /^frame-\d+\.png$/.test(f)).sort();
+          if (frames.length === 0) { resolve({ ok: false, message: 'FFmpeg finished but no PNG frames were written.' }); return; }
+          const first = probeSummary(await probe(path.join(framesDir, frames[0])) as Record<string, any>);
+          if (!first.hasVideo) { resolve({ ok: false, message: 'PNG sequence validation failed: first frame is not a readable image.' }); return; }
+          win.webContents.send('export:progress', { percent: 100, stage: 'Done', timeSec: totalDur });
+          resolve({
+            ok: true,
+            message: `PNG sequence validated: ${frames.length} frames (${first.width}×${first.height}) written to ${framesDir}.`,
+            outputPath: framesDir,
+            probe: { duration: totalDur, width: first.width, height: first.height, hasAudio: false, hasVideo: true, format: 'png-sequence', frames: frames.length },
+          });
+        } catch (e) {
+          resolve({ ok: false, message: `PNG sequence validation failed: ${(e as Error).message}` });
+        }
+        return;
+      }
       if (!fs.existsSync(opts.outputPath)) { resolve({ ok: false, message: 'FFmpeg finished but output file was not created.' }); return; }
       try {
         const summary = probeSummary(await probe(opts.outputPath) as Record<string, any>);
@@ -532,9 +562,37 @@ app.whenReady().then(() => {
   });
 
   // ----- export IPC -----
+  /* ---- Phase 10: SubRip subtitles — import reads one .srt file,
+   * export writes the text track serialised by the renderer. ---- */
+  ipcMain.handle('subtitles:import', async () => {
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const r = await dialog.showOpenDialog(win, {
+      title: 'Import subtitles', properties: ['openFile'],
+      filters: [{ name: 'SubRip subtitles', extensions: ['srt'] }],
+    });
+    if (r.canceled || !r.filePaths[0]) return { ok: false, message: 'Import cancelled' };
+    try {
+      const text = fs.readFileSync(r.filePaths[0], 'utf8');
+      return { ok: true, text, name: path.basename(r.filePaths[0]) };
+    } catch (err) { return { ok: false, message: (err as Error).message }; }
+  });
+  ipcMain.handle('subtitles:export', async (_e, content: string, name: string) => {
+    if (typeof content !== 'string' || content.trim() === '') return { ok: false, message: 'No subtitle text to export' };
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const safe = (name || 'subtitles').replace(/[\\/:*?"<>|]/g, '').trim() || 'subtitles';
+    const r = await dialog.showSaveDialog(win, {
+      title: 'Export subtitles', defaultPath: `${safe}.srt`,
+      filters: [{ name: 'SubRip subtitles', extensions: ['srt'] }],
+    });
+    if (r.canceled || !r.filePath) return { ok: false, message: 'Export cancelled' };
+    try {
+      fs.writeFileSync(r.filePath, content, 'utf8');
+      return { ok: true, path: r.filePath };
+    } catch (err) { return { ok: false, message: (err as Error).message }; }
+  });
   ipcMain.handle('export:pick-output', async (_e, name: string, format?: string) => {
     const fmt = (format || 'MP4').toUpperCase();
-    const ext = fmt === 'MOV' ? 'mov' : fmt === 'WEBM' ? 'webm' : fmt === 'GIF' ? 'gif' : 'mp4';
+    const ext = fmt === 'MOV' ? 'mov' : fmt === 'WEBM' ? 'webm' : fmt === 'GIF' ? 'gif' : fmt === 'PNG' ? 'png' : 'mp4';
     const r = await dialog.showSaveDialog({ defaultPath: `${name || 'export'}.${ext}`, filters: [{ name: `${fmt} file`, extensions: [ext] }] });
     return r.canceled ? { ok: false } : { ok: true, path: r.filePath };
   });

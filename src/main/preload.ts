@@ -32,6 +32,8 @@ const api = {
     ipcRenderer.on('ai:chat-event', handler as never);
     return () => ipcRenderer.removeListener('ai:chat-event', handler as never);
   },
+  subtitlesImport: () => ipcRenderer.invoke('subtitles:import'),
+  subtitlesExport: (content: string, name: string) => ipcRenderer.invoke('subtitles:export', content, name),
   exportStart: (project: unknown, opts: unknown) => ipcRenderer.invoke('export:start', project, opts),
   exportCancel: () => ipcRenderer.invoke('export:cancel'),
   exportPickOutput: (name: string, format?: string) => ipcRenderer.invoke('export:pick-output', name, format),

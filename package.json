@@ -3,7 +3,7 @@
   "dependencies": {
     "jszip": "^3.10.1"
   },
-  "description": "NX Cartoon Studio \u2014 Create. Animate. Edit. Produce. AI-powered cartoon production desktop app.",
+  "description": "NX Cartoon Studio — Create. Animate. Edit. Produce. AI-powered cartoon production desktop app.",
   "devDependencies": {
     "@types/node": "^22.10.2",
     "@types/react": "^18.3.12",
@@ -42,5 +42,5 @@
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.main.json --noEmit"
   },
-  "version": "0.9.0"
+  "version": "1.0.0"
 }

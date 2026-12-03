@@ -7,6 +7,7 @@ import {
   applyCharacterPatch, buildCharacterClip, createCharacterProfile, duplicateCharacter as duplicateCharacterShared,
   normalizeCharacter, restoreCharacterVersion as restoreCharacterShared, saveCharacterVersion as saveCharacterVersionShared,
 } from '@shared/characters';
+import { parseSrt, subtitleClipsFromCues, toSrt } from '@shared/subtitles';
 import { bridge } from './bridge';
 import { createSampleProject } from './sampleProject';
 
@@ -41,6 +42,24 @@ export interface ExportRuntime {
   progress: number; stage: string; startedAt: number | null; elapsedSec: number;
   message: string | null; outputPath: string | null;
   history: ExportHistoryEntry[];
+}
+
+/** Render queue (Phase 10): a job snapshots the project + export settings
+ * at enqueue time and renders AFTER any current/earlier jobs finish —
+ * jobs run strictly one at a time through the same performExport path as
+ * the single Start Export button. */
+export interface ExportQueueItem {
+  id: string;
+  projectName: string;
+  format: string; width: number; height: number; fps: number;
+  quality: string; audioBitrate: string;
+  outputPath: string;
+  status: 'queued' | 'rendering' | 'done' | 'error' | 'cancelled';
+  message: string | null;
+  enqueuedAt: string;
+  /** Deep snapshot taken at enqueue time — later edits never change a
+   * queued job. Internal: not persisted anywhere. */
+  project: Project;
 }
 
 interface State {
@@ -85,6 +104,14 @@ interface State {
   setExportOutputPath(p: string | null): void;
   startExport(): Promise<void>;
   cancelExport(): Promise<void>;
+  exportQueue: ExportQueueItem[];
+  enqueueExport(): Promise<void>;
+  processExportQueue(): Promise<void>;
+  removeQueueItem(id: string): void;
+  clearFinishedQueue(): void;
+  /** Phase 10: import a .srt file as text clips / export text clips as .srt. */
+  importSubtitles(): Promise<void>;
+  exportSubtitles(): Promise<void>;
   setView(v: ViewKey): void;
   setNotice(n: string | null): void;
   loadProject(p: Project): void;
@@ -126,6 +153,57 @@ interface State {
 
 const history = new History<Project>(100);
 const snapshot = (p: Project): Project => JSON.parse(JSON.stringify(p)) as Project;
+
+/** One real render through the bridge (FFmpeg + ffprobe validation in the
+ * main process), driving exportRt exactly like the original Start Export.
+ * Shared by startExport and the render queue (Phase 10) so both paths have
+ * identical progress, history and cancel semantics. `optsOverride` lets a
+ * queued job render with its enqueue-time settings instead of the live
+ * project's. Resolves when the render settles (done / error / cancelled —
+ * read exportRt.status for the outcome). */
+async function performExport(
+  get: () => State,
+  set: (partial: Partial<State>) => void,
+  project: Project,
+  outputPath: string,
+  optsOverride?: { format: string; width: number; height: number; fps: number; quality: string; audioBitrate: string },
+): Promise<void> {
+  const fmt = optsOverride?.format ?? (project.settings.exportFormat || 'MP4').toUpperCase();
+  const startedAt = Date.now();
+  set({ exportRt: { ...get().exportRt, status: 'rendering', progress: 0, stage: 'Rendering', startedAt, elapsedSec: 0, message: null, outputPath: null } });
+  const timer = setInterval(() => {
+    const rt = get().exportRt;
+    if (rt.status !== 'rendering' || !rt.startedAt) { clearInterval(timer); return; }
+    set({ exportRt: { ...rt, elapsedSec: (Date.now() - rt.startedAt) / 1000 } });
+  }, 250);
+  const r = await bridge().exportStart(project, {
+    format: fmt, width: optsOverride?.width ?? project.width, height: optsOverride?.height ?? project.height,
+    fps: optsOverride?.fps ?? project.fps,
+    quality: optsOverride?.quality ?? project.settings.exportQuality, outputPath,
+    audioBitrate: optsOverride?.audioBitrate ?? project.settings.exportAudioBitrate ?? '160k',
+  });
+  clearInterval(timer);
+  const rt = get().exportRt;
+  if (rt.status === 'cancelled') return; // cancelExport already recorded the outcome
+  if (r.ok) {
+    const probe = r.probe as { duration?: number } | undefined;
+    const dur = typeof probe?.duration === 'number' ? probe.duration : 0;
+    set({
+      exportRt: {
+        ...rt, status: 'done', progress: 100, stage: 'Done',
+        message: r.message, outputPath: r.outputPath || outputPath,
+        history: [{
+          id: uid(), at: new Date().toISOString(), format: fmt, durationSec: dur,
+          outputPath: r.outputPath || outputPath, probeSummary: r.message,
+        }, ...rt.history],
+      },
+      notice: 'Export finished and validated with ffprobe.',
+    });
+    if (project.settings.autoOpenFolder && r.outputPath) void bridge().shellOpenFolder(r.outputPath);
+  } else {
+    set({ exportRt: { ...rt, status: 'error', progress: 0, message: r.message } });
+  }
+}
 
 export const useStore = create<State>((set, get) => {
   const commit = (p: Project) => {
@@ -199,6 +277,7 @@ export const useStore = create<State>((set, get) => {
     previewFps: 0,
     setPreviewFps: n => { if (Math.abs(get().previewFps - n) >= 1) set({ previewFps: Math.round(n) }); },
     exportRt: { status: 'idle', progress: 0, stage: '', startedAt: null, elapsedSec: 0, message: null, outputPath: null, history: [] },
+    exportQueue: [],
     startExport: async () => {
       const s = get();
       if (s.exportRt.status === 'rendering') return;
@@ -217,39 +296,92 @@ export const useStore = create<State>((set, get) => {
         outputPath = pick.path;
         set({ exportOutputPath: outputPath });
       }
-      const pick = { path: outputPath };
-      const startedAt = Date.now();
-      set({ exportRt: { ...get().exportRt, status: 'rendering', progress: 0, stage: 'Rendering', startedAt, elapsedSec: 0, message: null, outputPath: null } });
-      const timer = setInterval(() => {
-        const rt = get().exportRt;
-        if (rt.status !== 'rendering' || !rt.startedAt) { clearInterval(timer); return; }
-        set({ exportRt: { ...rt, elapsedSec: (Date.now() - rt.startedAt) / 1000 } });
-      }, 250);
-      const r = await bridge().exportStart(project, {
-        format: fmt, width: project.width, height: project.height, fps: project.fps,
-        quality: project.settings.exportQuality, outputPath: pick.path, audioBitrate: project.settings.exportAudioBitrate || '160k',
-      });
-      clearInterval(timer);
-      const rt = get().exportRt;
-      if (rt.status === 'cancelled') return; // cancelExport already recorded the outcome
-      if (r.ok) {
-        const probe = r.probe as { duration?: number } | undefined;
-        const dur = typeof probe?.duration === 'number' ? probe.duration : 0;
-        set({
-          exportRt: {
-            ...rt, status: 'done', progress: 100, stage: 'Done',
-            message: r.message, outputPath: r.outputPath || pick.path,
-            history: [{
-              id: uid(), at: new Date().toISOString(), format: fmt, durationSec: dur,
-              outputPath: r.outputPath || pick.path, probeSummary: r.message,
-            }, ...rt.history],
-          },
-          notice: 'Export finished and validated with ffprobe.',
-        });
-        if (project.settings.autoOpenFolder && r.outputPath) void bridge().shellOpenFolder(r.outputPath);
-      } else {
-        set({ exportRt: { ...rt, status: 'error', progress: 0, message: r.message } });
+      await performExport(get, set, project, outputPath);
+      void get().processExportQueue();
+    },
+    enqueueExport: async () => {
+      const s = get();
+      const project = s.project;
+      if (project.clips.length === 0) { set({ notice: 'Timeline is empty — add clips before queueing an export.' }); return; }
+      const fmt = (project.settings.exportFormat || 'MP4').toUpperCase();
+      const pick = await bridge().exportPickOutput(project.name, fmt);
+      if (!pick.ok || !pick.path) {
+        if (!bridge().isElectron) set({ notice: 'Choosing an output file needs the desktop app — the render queue is unavailable in browser preview.' });
+        return;
       }
+      const item: ExportQueueItem = {
+        id: uid(), projectName: project.name, format: fmt,
+        width: project.width, height: project.height, fps: project.fps,
+        quality: project.settings.exportQuality, audioBitrate: project.settings.exportAudioBitrate || '160k',
+        outputPath: pick.path, status: 'queued', message: null,
+        enqueuedAt: new Date().toISOString(),
+        project: JSON.parse(JSON.stringify(project)) as Project,
+      };
+      set({ exportQueue: [...get().exportQueue, item], notice: `Queued export: ${fmt} → ${pick.path}` });
+      void get().processExportQueue();
+    },
+    processExportQueue: async () => {
+      // Strictly one render at a time: bail if a render (manual or queued)
+      // is already running — its completion re-kicks this processor.
+      if (get().exportRt.status === 'rendering') return;
+      const next = get().exportQueue.find(q => q.status === 'queued');
+      if (!next) return;
+      set({ exportQueue: get().exportQueue.map(q => q.id === next.id ? { ...q, status: 'rendering' as const } : q) });
+      await performExport(get, set, next.project, next.outputPath, {
+        format: next.format, width: next.width, height: next.height, fps: next.fps,
+        quality: next.quality, audioBitrate: next.audioBitrate,
+      });
+      const rt = get().exportRt;
+      const finalStatus = rt.status === 'done' ? 'done' as const : rt.status === 'cancelled' ? 'cancelled' as const : 'error' as const;
+      set({
+        exportQueue: get().exportQueue.map(q => q.id === next.id
+          ? { ...q, status: finalStatus, message: rt.message }
+          : q),
+      });
+      void get().processExportQueue();
+    },
+    importSubtitles: async () => {
+      let res: Awaited<ReturnType<ReturnType<typeof bridge>['subtitlesImport']>>;
+      try { res = await bridge().subtitlesImport(); }
+      catch (e) { set({ notice: `Subtitle import failed: ${(e as Error).message}` }); return; }
+      if (!res.ok || res.text == null) {
+        if (res.message && !/cancel|no file/i.test(res.message)) set({ notice: `Subtitle import failed: ${res.message}` });
+        return;
+      }
+      const { cues, skipped } = parseSrt(res.text);
+      if (cues.length === 0) { set({ notice: `No valid subtitle cues found in ${res.name || 'that file'} — nothing imported.` }); return; }
+      const p = get().project;
+      let tracks = p.tracks;
+      let track = tracks.find(t => t.kind === 'text');
+      if (!track) {
+        track = { id: uid(), name: 'Subtitles', kind: 'text' as const, locked: false, visible: true, muted: false };
+        tracks = [...tracks, track];
+      }
+      if (trackLockedGuard(track.id)) return;
+      const clips = subtitleClipsFromCues(cues, track.id);
+      commit({ ...p, tracks, clips: [...p.clips, ...clips] });
+      set({ notice: `Imported ${clips.length} subtitle cue(s)${skipped ? ` — ${skipped} malformed block(s) skipped` : ''} onto “${track.name}”. Edit them like any text clip.` });
+    },
+    exportSubtitles: async () => {
+      const p = get().project;
+      const srt = toSrt(p.clips);
+      if (!srt) { set({ notice: 'No text clips with content to export as subtitles.' }); return; }
+      let res: Awaited<ReturnType<ReturnType<typeof bridge>['subtitlesExport']>>;
+      try { res = await bridge().subtitlesExport(srt, p.name || 'subtitles'); }
+      catch (e) { set({ notice: `Subtitle export failed: ${(e as Error).message}` }); return; }
+      if (!res.ok) {
+        if (res.message && !/cancel/i.test(res.message)) set({ notice: `Subtitle export failed: ${res.message}` });
+        return;
+      }
+      set({ notice: `Subtitles exported${res.path ? ` to ${res.path}` : ''}.` });
+    },
+    removeQueueItem: id => {
+      const item = get().exportQueue.find(q => q.id === id);
+      if (!item || item.status === 'rendering') return;
+      set({ exportQueue: get().exportQueue.filter(q => q.id !== id) });
+    },
+    clearFinishedQueue: () => {
+      set({ exportQueue: get().exportQueue.filter(q => q.status === 'queued' || q.status === 'rendering') });
     },
     cancelExport: async () => {
       const r = await bridge().exportCancel();
@@ -468,7 +600,10 @@ export const useStore = create<State>((set, get) => {
         set({ selectedClipId: firstCopy.id, selectedIds: copies.map(c => c.id), notice: `Duplicated compound group (${copies.length} clips).` });
         return;
       }
-      const copy: Clip = { ...clip, id: uid(), start: clip.start + clip.duration, keyframes: clip.keyframes.map(k => ({ ...k, id: uid() })) };
+      // Keyframe times are ABSOLUTE (Phase 5): the copy starts one duration
+      // later, so its keyframes shift by the same amount — otherwise the
+      // duplicate silently replays the original's animation timing.
+      const copy: Clip = { ...clip, id: uid(), start: clip.start + clip.duration, keyframes: clip.keyframes.map(k => ({ ...k, id: uid(), time: k.time + clip.duration })) };
       commit({ ...p, clips: [...p.clips, copy] });
       set({ selectedClipId: copy.id, selectedIds: [copy.id] });
     },
@@ -486,7 +621,10 @@ export const useStore = create<State>((set, get) => {
     paste: () => {
       const { project: p, clipboard, playhead } = get(); if (!clipboard) return;
       if (trackLockedGuard(clipboard.trackId)) return;
-      const copy: Clip = { ...clipboard, id: uid(), start: playhead };
+      // Same absolute-time rule as duplicate: shift the clipboard clip's
+      // keyframes by the paste offset and give them fresh ids.
+      const shift = playhead - clipboard.start;
+      const copy: Clip = { ...clipboard, id: uid(), start: playhead, keyframes: clipboard.keyframes.map(k => ({ ...k, id: uid(), time: k.time + shift })) };
       commit({ ...p, clips: [...p.clips, copy] });
       set({ selectedClipId: copy.id });
     },

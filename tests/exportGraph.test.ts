@@ -124,6 +124,61 @@ describe('buildExportArgs', () => {
       expect(graph).toContain('[vt0]null[vout]');
     });
   });
+  describe('Phase 10 golden-path regressions', () => {
+    it('transition after a concat junction: segments are timebase-normalised for xfade', () => {
+      const p = createEmptyProject();
+      const img = (id: string) => ({ id, name: `${id}.png`, kind: 'image' as const, sourcePath: `/tmp/${id}.png`, storedPath: '', duration: 2, width: 640, height: 360, sizeBytes: 1, thumbnail: null, mime: 'png' });
+      p.assets = [img('i1'), img('i2'), img('i3')];
+      p.clips = [
+        clip({ id: '1', assetId: 'i1', type: 'image', start: 0, duration: 2, out: 2 }),
+        clip({ id: '2', assetId: 'i2', type: 'image', start: 2, duration: 2, out: 2 }),
+        clip({ id: '3', assetId: 'i3', type: 'image', start: 4, duration: 2, out: 2, transitionIn: { type: 'fade', duration: 0.5 } }),
+      ];
+      const { args } = buildExportArgs(p, { format: 'MP4', width: 640, height: 360, fps: 30, quality: 'High', outputPath: '/tmp/o.mp4' }, tmp, () => true);
+      const graph = args[args.indexOf('-filter_complex') + 1];
+      // Every segment carries settb=AVTB — concat re-bases to AVTB while a
+      // fresh segment keeps 1/fps, and xfade refuses mismatched timebases.
+      expect(graph.match(/settb=AVTB/g)?.length).toBe(3);
+      expect(graph).toContain('concat=n=2');
+      expect(graph).toContain('xfade=transition=fade:duration=0.5:offset=3.5');
+    });
+
+    it('PNG sequence: pattern output, video only, no audio chain', () => {
+      const p = createEmptyProject();
+      p.assets = [
+        { id: 'v1', name: 'a.mp4', kind: 'video', sourcePath: '/tmp/a.mp4', storedPath: '', duration: 2, width: 640, height: 360, sizeBytes: 1, thumbnail: null, mime: 'mp4' },
+        { id: 'au', name: 't.mp3', kind: 'audio', sourcePath: '/tmp/t.mp3', storedPath: '', duration: 2, width: 0, height: 0, sizeBytes: 1, thumbnail: null, mime: 'mp3' },
+      ];
+      p.clips = [
+        clip({ id: '1', assetId: 'v1', start: 0, duration: 2, out: 2 }),
+        clip({ id: '2', trackId: 'track-audio', assetId: 'au', type: 'audio', duration: 2, out: 2 }),
+      ];
+      const pattern = '/tmp/frames/frame-%04d.png';
+      const { args } = buildExportArgs(p, { format: 'PNG', width: 640, height: 360, fps: 30, quality: 'High', outputPath: pattern }, tmp, () => true);
+      expect(args[args.length - 1]).toBe(pattern);
+      expect(args).not.toContain('aac');
+      expect(args.join(' ')).not.toContain('amix');
+      expect(args.join(' ')).not.toContain('[aout]');
+    });
+
+    it('audio is padded/trimmed to the video duration and -shortest is gone', () => {
+      const p = createEmptyProject();
+      p.assets = [
+        { id: 'v1', name: 'a.mp4', kind: 'video', sourcePath: '/tmp/a.mp4', storedPath: '', duration: 6, width: 640, height: 360, sizeBytes: 1, thumbnail: null, mime: 'mp4' },
+        { id: 'au', name: 't.mp3', kind: 'audio', sourcePath: '/tmp/t.mp3', storedPath: '', duration: 2, width: 0, height: 0, sizeBytes: 1, thumbnail: null, mime: 'mp3' },
+      ];
+      p.clips = [
+        clip({ id: '1', assetId: 'v1', start: 0, duration: 6, out: 6 }),
+        clip({ id: '2', trackId: 'track-audio', assetId: 'au', type: 'audio', duration: 2, out: 2 }),
+      ];
+      const { args } = buildExportArgs(p, { format: 'MP4', width: 640, height: 360, fps: 30, quality: 'High', outputPath: '/tmp/o.mp4' }, tmp, () => true);
+      const graph = args[args.indexOf('-filter_complex') + 1];
+      // 2 s of music under a 6 s video must NOT truncate the export:
+      // the mix is silence-padded to the 6 s video duration instead.
+      expect(graph).toContain('apad,atrim=0:6');
+      expect(args).not.toContain('-shortest');
+    });
+  });
   it('falls back to a color background + silent audio when the timeline has no media', () => {
     const p = createEmptyProject();
     const { args } = buildExportArgs(p, { format: 'MP4', width: 640, height: 360, fps: 30, quality: 'Medium', outputPath: '/tmp/o.mp4' }, tmp, () => true);

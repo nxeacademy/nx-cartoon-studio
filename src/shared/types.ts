@@ -389,7 +389,7 @@ export const FEATURE_FLAGS = {
   animationEngine: { phase: 5, enabled: true, label: 'Animation Engine (keyframes, presets, facial, lip-sync) — delivered by src/features/animation' },
   documentaryMode: { phase: 8, enabled: true, label: 'Documentary Mode (narration script, B-roll scenes, lower-thirds, build timeline)' },
   audioStudioAdvanced: { phase: 8, enabled: true, label: 'Audio Studio (recording, mixing, waveforms, TTS provider)' },
-  templatesMarketplace: { phase: 8, enabled: false, label: 'Template Library' },
+  templatesMarketplace: { phase: 10, enabled: true, label: 'Template Library (built-in local gallery — every template builds a real editable project; no network/marketplace)' },
 } as const;
 
 export function uid(): string {

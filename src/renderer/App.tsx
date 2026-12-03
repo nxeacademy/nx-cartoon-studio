@@ -24,7 +24,7 @@ import {
 import type { AnimationPreset, EasingName, Pose, PropertyTrack } from '../features/animation';
 import PixiCharacterStage, { type PixiStageState } from './PixiCharacterStage';
 import type { AiSettings, Asset, Clip, Project } from '@shared/types';
-import { FEATURE_FLAGS } from '@shared/types';
+import { TEMPLATES, buildTemplateProject } from './templates';
 import { clipsAtTime, formatTimecode, projectDuration, sampleTransformProps } from '@shared/timeline';
 import { cssImageUrl, pathToFileUrl } from '@shared/fileUrl';
 import { clipEffectsOf, cssClipPathFor, cssFilterFor, effectiveDuration, normalizeTransition, TRANSITION_TYPES } from '@shared/effects';
@@ -147,6 +147,7 @@ function MediaLibrary() {
       </div>
       <div className="p-2.5 flex flex-col gap-2 overflow-y-auto">
         <button onClick={importMedia} className="nx-btn-primary w-full py-2 rounded-lg text-white text-[13px] font-semibold flex items-center justify-center gap-1.5"><Upload size={14} /> Import</button>
+        <button onClick={() => { void useStore.getState().importSubtitles(); }} className="w-full py-1.5 rounded-lg bg-nx-panel3 text-[12px] flex items-center justify-center gap-1.5 hover:bg-[#2C3570]" title="Import a SubRip (.srt) subtitle file as editable text clips on the text track"><Type size={13} /> Import subtitles (.srt)</button>
         <div className="flex items-center gap-1.5 bg-nx-panel2 rounded-lg px-2 border border-nx-border">
           <Search size={13} className="text-nx-muted" />
           <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search media..." className="bg-transparent border-none text-[12px] py-1.5 w-full" />
@@ -1198,7 +1199,7 @@ function NvidiaPanel({ compact }: { compact?: boolean }) {
 function map2(r: string): string { return ({ '480p': '854×480', '720p': '1280×720', '1080p': '1920×1080', '1440p': '2560×1440', '4K': '3840×2160' } as Record<string, string>)[r] || r; }
 
 const RES_MAP: Record<string, [number, number]> = { '480p': [854, 480], '720p': [1280, 720], '1080p': [1920, 1080], '1440p': [2560, 1440], '4K': [3840, 2160] };
-export const EXPORT_FORMATS = ['MP4', 'MOV', 'WebM', 'GIF'];
+export const EXPORT_FORMATS = ['MP4', 'MOV', 'WebM', 'GIF', 'PNG'];
 
 /** Shared export settings fields — bound to project.settings in the store,
  * so the floating Export dialog and every summary stay in sync. All formats
@@ -1246,6 +1247,7 @@ function ExportSettingsFields() {
           </select></label>
       )}
       {st.exportFormat === 'GIF' && <p className="text-[11.5px] text-nx-muted">GIF exports video only — no audio track.</p>}
+      {st.exportFormat === 'PNG' && <p className="text-[11.5px] text-nx-muted">PNG sequence — every frame is written as a PNG image into a “&lt;name&gt;-frames” folder next to the chosen file. No audio track.</p>}
       <label className="flex items-center gap-2 mt-0.5 cursor-pointer">
         <input type="checkbox" checked={st.autoOpenFolder} onChange={e => patch({ autoOpenFolder: e.target.checked })} className="accent-[#2563EB] w-[15px] h-[15px]" />
         Auto Open Output Folder</label>
@@ -1257,7 +1259,7 @@ function ExportSettingsFields() {
  * Uses ONLY the store's export runtime (startExport/cancelExport), which
  * drives the existing main-process FFmpeg pipeline + ffprobe validation. */
 function ExportDialog() {
-  const { project, playhead, exportRt, startExport, cancelExport, exportOutputPath, setExportOutputPath, setNotice } = useStore();
+  const { project, playhead, exportRt, startExport, cancelExport, exportOutputPath, setExportOutputPath, setNotice, exportQueue, enqueueExport, removeQueueItem, clearFinishedQueue } = useStore();
   const [fileName, setFileName] = useState(project.name || 'export');
   const [logOpen, setLogOpen] = useState(false);
   const dur = projectDuration(project);
@@ -1268,7 +1270,7 @@ function ExportDialog() {
   const frameAsset = frameClip ? project.assets.find(a => a.id === frameClip.assetId) : undefined;
   const thumb = frameAsset ? (thumbUrl(frameAsset) || assetUrl(frameAsset)) : null;
   const fmt = (project.settings.exportFormat || 'MP4').toUpperCase();
-  const ext = fmt === 'MOV' ? 'mov' : fmt === 'WEBM' ? 'webm' : fmt === 'GIF' ? 'gif' : 'mp4';
+  const ext = fmt === 'MOV' ? 'mov' : fmt === 'WEBM' ? 'webm' : fmt === 'GIF' ? 'gif' : fmt === 'PNG' ? 'png' : 'mp4';
 
   const chooseOutput = async () => {
     const pick = await bridge().exportPickOutput(fileName || project.name, fmt);
@@ -1341,6 +1343,35 @@ function ExportDialog() {
         </div>
       )}
 
+      <div>
+        <div className="flex items-center justify-between mb-1.5">
+          <div className="font-semibold text-[12.5px]">Render queue</div>
+          <div className="flex gap-1.5">
+            {exportQueue.some(q => q.status === 'done' || q.status === 'error' || q.status === 'cancelled') && (
+              <button onClick={() => clearFinishedQueue()} className="text-[11.5px] text-nx-muted underline">Clear finished</button>
+            )}
+            <button onClick={() => void enqueueExport()} disabled={empty} className="px-2.5 py-1 rounded-lg bg-nx-panel3 text-[11.5px] font-semibold disabled:opacity-40">+ Add current settings to queue</button>
+          </div>
+        </div>
+        {exportQueue.length === 0
+          ? <p className="text-[11.5px] text-nx-muted leading-relaxed">Queue several renders (for example an MP4 and a PNG sequence) and they will run one after another. Each job snapshots the project and settings when you add it, and asks where to save up front.</p>
+          : (
+            <div className="flex flex-col gap-1.5">
+              {exportQueue.map(q => (
+                <div key={q.id} className="flex items-center gap-2 rounded-lg border border-nx-border bg-nx-panel2 px-2.5 py-1.5 text-[11.5px]">
+                  <span className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold ${q.status === 'done' ? 'bg-green-500/20 text-green-300' : q.status === 'rendering' ? 'bg-violet-500/25 text-violet-200' : q.status === 'error' ? 'bg-red-500/20 text-red-300' : q.status === 'cancelled' ? 'bg-yellow-500/20 text-yellow-200' : 'bg-nx-panel3 text-nx-muted'}`}>{q.status.toUpperCase()}</span>
+                  <span className="font-semibold shrink-0">{q.format}</span>
+                  <span className="text-nx-muted shrink-0">{q.width}×{q.height} @ {q.fps}</span>
+                  <span className="truncate text-nx-muted flex-1" title={q.message || q.outputPath}>{q.message || q.outputPath}</span>
+                  {q.status === 'rendering'
+                    ? <button onClick={() => void cancelExport()} className="text-red-300 underline shrink-0">Cancel</button>
+                    : <button onClick={() => removeQueueItem(q.id)} className="text-nx-muted underline shrink-0">Remove</button>}
+                </div>
+              ))}
+            </div>
+          )}
+      </div>
+
       {exportRt.history.length > 0 && (
         <div>
           <div className="font-semibold text-[12.5px] mb-1.5">Export history (this session)</div>
@@ -1362,19 +1393,49 @@ function ExportDialog() {
         className="nx-btn-export w-full py-3 rounded-[12px] text-white font-bold text-[15.5px] flex items-center justify-center gap-2">
         <Rocket size={19} />{rendering ? `Rendering… ${exportRt.progress}%` : 'Start Export'}
       </button>
-      <p className="text-[11px] text-nx-muted leading-relaxed">Pipeline: video-track clips are trimmed and concatenated at the output resolution, text clips are burned in with drawtext, and the first audio-track clip is mixed in (except GIF, which is video-only). Success is shown only after ffprobe validates the output file.</p>
+      <button onClick={() => { void useStore.getState().exportSubtitles(); }} className="w-full py-2 rounded-lg bg-white/10 border border-white/20 text-[12.5px] hover:bg-white/15 transition" title="Write the project's text clips to a SubRip (.srt) subtitle file">Export subtitles (.srt) from text clips</button>
+      <p className="text-[11px] text-nx-muted leading-relaxed">Pipeline: video-track clips are trimmed and concatenated at the output resolution (with transitions and per-clip effects), character clips are composited with their keyframed animation, text clips are burned in with drawtext, and all audio-track clips are mixed with their volume, fades and pan (except GIF, which is video-only). Success is shown only after ffprobe validates the output file.</p>
     </div>
   );
 }
 
-function PhasePlaceholder({ title, flagKey }: { title: string; flagKey: keyof typeof FEATURE_FLAGS }) {
-  const flag = FEATURE_FLAGS[flagKey];
+/** Template Library (Phase 10): a built-in, fully local gallery. Every
+ * template builds a REAL project (ordinary assets/clips/characters) that
+ * loads into the editor — no network, no marketplace, no downloads. */
+function TemplatesView() {
+  const { loadProject, setView, setNotice, dirty } = useStore();
+  const use = (id: string, name: string) => {
+    if (dirty && !window.confirm('Your current project has unsaved changes. Replace it with this template?')) return;
+    const p = buildTemplateProject(id);
+    if (!p) { setNotice('Template not found.'); return; }
+    loadProject(p);
+    setView('editor');
+    setNotice(`Template loaded: ${name} — every clip is real and editable.`);
+  };
   return (
-    <div className="flex-1 flex items-start justify-center p-8 overflow-y-auto">
-      <div className="rounded-2xl border border-nx-border bg-nx-panel2 p-5 text-center">
-        <Gauge size={30} className="mx-auto text-nx-primary2" />
-        <h2 className="text-[15px] font-bold mt-3">{title}</h2>
-        <p className="text-[12.5px] text-nx-muted mt-2 leading-relaxed">This module is scheduled for <b className="text-white">Phase {flag.phase}</b> and is behind a feature flag (<code>{flagKey}: disabled</code>). It is intentionally not shipped with fake controls. Everything that IS built — project engine, multitrack timeline, preview, animation module, NVIDIA connection test and FFmpeg export — works in the editor behind this panel.</p>
+    <div className="flex-1 overflow-y-auto p-6">
+      <div className="max-w-[980px] mx-auto">
+        <h2 className="text-[17px] font-bold flex items-center gap-2"><LayoutTemplate size={19} className="text-nx-primary2" /> Template Library</h2>
+        <p className="text-[12.5px] text-nx-muted mt-1.5 leading-relaxed">
+          Built-in starter projects that ship with the app — fully local, no downloads and no account.
+          Using a template replaces the current project with a real, editable project: every asset, clip,
+          character and keyframe can be changed, re-timed or deleted like hand-made work.
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-5">
+          {TEMPLATES.map(t => (
+            <div key={t.id} className="rounded-2xl border border-nx-border bg-nx-panel2 p-4 flex flex-col gap-2" data-testid={`template-${t.id}`}>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[14px] font-bold leading-snug">{t.name}</h3>
+                <span className="shrink-0 text-[10.5px] px-2 py-0.5 rounded-full bg-nx-panel3 text-nx-muted">{t.category}</span>
+              </div>
+              <p className="text-[12.5px] text-nx-muted leading-relaxed flex-1">{t.description}</p>
+              <div className="flex items-center justify-between gap-2 mt-1">
+                <span className="text-[11.5px] text-nx-muted">{t.summary}</span>
+                <button onClick={() => use(t.id, t.name)} className="px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-white" style={{ background: 'linear-gradient(135deg,#7C3AED,#4C1D95)' }}>Use template</button>
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   );
@@ -2148,7 +2209,7 @@ export default function App() {
         {view === 'audio' && <AudioStudio />}
         {view === 'documentary' && <DocumentaryStudio />}
         {view === 'assets' && <AssetsView />}
-        {view === 'templates' && <PhasePlaceholder title="Templates" flagKey="templatesMarketplace" />}
+        {view === 'templates' && <TemplatesView />}
         {view === 'settings' && <SettingsView />}
       </div>
       <footer className="h-[26px] shrink-0 flex items-center px-3 gap-4 text-[11px] text-nx-muted border-t border-[#232A5E]" style={{ background: '#101233' }}>

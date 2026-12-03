@@ -483,8 +483,38 @@ removed from scope by Boss's 2D-only decision, 2026-12-03.)
       the new explicit resize path cover correctness); the final
       installer size awaits the CI release measurement.
 
-## Phase 10 — Release ⬜
-Windows regression pass, NSIS + portable build on Windows, docs/manual, sample project.
+## Phase 10 — Release ✅ (2026-12-03)
+Final regression + docs + v1.0.0 readiness. Full audit in docs/FINAL_CRITERIA.md
+(24 criteria: 24 verified — 6 with a documented limitation — 0 partial, 0 not met).
+- [x] **Criteria checklist** docs/FINAL_CRITERIA.md with per-criterion evidence.
+- [x] **Golden path E2E**: idea → Director → characters → storyboard → timeline →
+      hand edits (preset + transition + dialogue rewrite) → real MP4 export
+      (39.50 s, H.264+AAC) + start/mid/end frames, in hidden_files/qa/.
+- [x] **Two consecutive clean full cycles** on the final tree: build 0 errors,
+      394/394 tests, 8/8 export verifiers, all driven QA (qa–qa11 + golden)
+      pass, 0 console errors, screenshots reviewed.
+- [x] **Templates shipped** (was the last flagged-off module): 5 built-in local
+      templates building real projects; qa11 + integrity tests.
+- [x] **Render queue + PNG sequence export** (completion-definition gaps, now
+      implemented): snapshot jobs one-at-a-time; sequence verifier proves
+      30 frames / 1 s @30 fps.
+- [x] **Subtitles** (completion-definition item): .srt import → text clips,
+      text track → .srt export; parser/serializer tests + qa11 round-trip.
+- [x] **Bugs found by the golden path, fixed at the root**: xfade-after-concat
+      timebase failure (settb=AVTB per segment) and `-shortest` truncating
+      exports to the audio length (audio now padded to the video duration);
+      regression verifier scripts/verify-export-phase10.js. Phase 5 leftover
+      fixed too: duplicated/pasted clips now carry keyframes shifted to the
+      clip's new start.
+- [x] **Docs**: README rewritten; docs/USER_GUIDE.md; docs/TROUBLESHOOTING.md.
+- [x] **Sample project** verified as the first-run experience (qa10-golden).
+- Version bumped to **1.0.0** (every criterion verified or an explicitly
+  documented limitation). Tagging + the v1.0.0 GitHub release are the
+  parent step after this commit. Carried limitations: unsigned EXEs;
+  installed-app smoke test on a real Windows PC still the user's first
+  install; PixiJS in packaged Electron covered by the DOM fallback;
+  masks preview-only / reverse export-only (badged in-app); character
+  bake sampled at ≤0.5 s steps.
 
 ## UI Rebuild Pass — 2026-12-03 ✅
 Boss rejected the first UI (flat, muted, empty, wrong gradients). This pass:

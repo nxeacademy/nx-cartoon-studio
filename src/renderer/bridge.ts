@@ -41,6 +41,9 @@ export interface NxBridge {
   ttsGenerate(text: string): Promise<{ ok: boolean; message?: string; asset?: Asset }>;
   /** Phase 8: persist a MediaRecorder blob as a real media asset. */
   mediaSaveRecording(name: string, blob: Blob): Promise<{ ok: boolean; message?: string; asset?: Asset }>;
+  /** Phase 10: SubRip subtitle import/export (see shared/subtitles.ts). */
+  subtitlesImport(): Promise<{ ok: boolean; text?: string; name?: string; message?: string }>;
+  subtitlesExport(content: string, name: string): Promise<{ ok: boolean; path?: string; message?: string }>;
   exportPickOutput(name: string, format?: string): Promise<{ ok: boolean; path?: string }>;
   exportStart(p: Project, opts: unknown): Promise<{ ok: boolean; message: string; outputPath?: string; probe?: unknown }>;
   exportCancel(): Promise<{ ok: boolean; message?: string }>;
@@ -266,6 +269,23 @@ function webBridge(): NxBridge {
         return { ok: false, message: `Request failed: ${(e as Error).message}` };
       }
     },
+    async subtitlesImport() {
+      return new Promise(resolve => {
+        const input = document.createElement('input'); input.type = 'file'; input.accept = '.srt';
+        input.onchange = async () => {
+          const f = input.files?.[0];
+          if (!f) { resolve({ ok: false, message: 'No file selected' }); return; }
+          resolve({ ok: true, text: await f.text(), name: f.name });
+        };
+        input.click();
+      });
+    },
+    async subtitlesExport(content, name) {
+      const url = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }));
+      const a = document.createElement('a'); a.href = url; a.download = `${name}.srt`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      return { ok: true, path: `${name}.srt (browser download)` };
+    },
     async exportPickOutput() { return { ok: false }; },
     async exportStart() { return { ok: false, message: 'FFmpeg export requires the NX Cartoon Studio desktop app. The render pipeline is verified by the automated sample-export test (see README).' }; },
     async exportCancel() { return { ok: false, message: 'No export running' }; },
@@ -327,6 +347,8 @@ export function bridge(): NxBridge {
       const buf = await blob.arrayBuffer();
       return call('mediaSaveRecording', name, blob.type, buf);
     },
+    subtitlesImport: () => call('subtitlesImport'),
+    subtitlesExport: (c, n) => call('subtitlesExport', c, n),
     exportPickOutput: (n, f) => call('exportPickOutput', n, f),
     exportStart: (p, o) => call('exportStart', p, o),
     exportCancel: () => call('exportCancel'),

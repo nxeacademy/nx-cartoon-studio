@@ -32,6 +32,38 @@ describe('buildExportArgs', () => {
     expect(joined).toContain('aac');
     expect(args[args.length - 1]).toBe('/tmp/out.mp4');
   });
+  it('MOV uses libx264 + aac with faststart', () => {
+    const p = createEmptyProject();
+    const { args } = buildExportArgs(p, { format: 'MOV', width: 640, height: 360, fps: 30, quality: 'High', outputPath: '/tmp/o.mov' }, tmp, () => true);
+    const joined = args.join(' ');
+    expect(joined).toContain('libx264');
+    expect(joined).toContain('aac');
+    expect(joined).toContain('+faststart');
+    expect(args[args.length - 1]).toBe('/tmp/o.mov');
+  });
+  it('WebM uses libvpx-vp9 + libopus', () => {
+    const p = createEmptyProject();
+    const { args } = buildExportArgs(p, { format: 'WebM', width: 640, height: 360, fps: 30, quality: 'Medium', outputPath: '/tmp/o.webm' }, tmp, () => true);
+    const joined = args.join(' ');
+    expect(joined).toContain('libvpx-vp9');
+    expect(joined).toContain('libopus');
+    expect(joined).not.toContain('libx264');
+  });
+  it('GIF is video-only: gif codec, no audio map, no silent-track input', () => {
+    const p = createEmptyProject();
+    const { args } = buildExportArgs(p, { format: 'GIF', width: 640, height: 360, fps: 30, quality: 'High', outputPath: '/tmp/o.gif' }, tmp, () => true);
+    const joined = args.join(' ');
+    expect(joined).toContain('-c:v gif');
+    expect(joined).not.toContain('anullsrc');
+    expect(joined).not.toContain('aac');
+    expect(args.filter(a => a === '-map')).toHaveLength(1);
+    expect(args[args.length - 1]).toBe('/tmp/o.gif');
+  });
+  it('honours a custom audio bitrate', () => {
+    const p = createEmptyProject();
+    const { args } = buildExportArgs(p, { format: 'MP4', width: 640, height: 360, fps: 30, quality: 'High', outputPath: '/tmp/o.mp4', audioBitrate: '256k' }, tmp, () => true);
+    expect(args.join(' ')).toContain('-b:a 256k');
+  });
   it('falls back to a color background + silent audio when the timeline has no media', () => {
     const p = createEmptyProject();
     const { args } = buildExportArgs(p, { format: 'MP4', width: 640, height: 360, fps: 30, quality: 'Medium', outputPath: '/tmp/o.mp4' }, tmp, () => true);

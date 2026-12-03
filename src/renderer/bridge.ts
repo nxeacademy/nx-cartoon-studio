@@ -20,7 +20,7 @@ export interface NxBridge {
   aiSaveSettings(s: Partial<AiSettings>, key?: string): Promise<AiSettings>;
   aiTest(): Promise<{ ok: boolean; message: string; at: string }>;
   aiGeneratePlan(idea: string, style: string): Promise<{ ok: boolean; message?: string; plan?: { title: string; scenes: { name: string; durationSec: number; dialogue: string; description: string }[] } }>;
-  exportPickOutput(name: string): Promise<{ ok: boolean; path?: string }>;
+  exportPickOutput(name: string, format?: string): Promise<{ ok: boolean; path?: string }>;
   exportStart(p: Project, opts: unknown): Promise<{ ok: boolean; message: string; outputPath?: string; probe?: unknown }>;
   exportCancel(): Promise<{ ok: boolean; message?: string }>;
   shellOpenFolder(p: string): Promise<unknown>;
@@ -150,7 +150,7 @@ export function bridge(): NxBridge {
     aiSaveSettings: (s, k) => call('aiSaveSettings', s, k),
     aiTest: () => call('aiTest'),
     aiGeneratePlan: (i, s) => call('aiGeneratePlan', i, s),
-    exportPickOutput: n => call('exportPickOutput', n),
+    exportPickOutput: (n, f) => call('exportPickOutput', n, f),
     exportStart: (p, o) => call('exportStart', p, o),
     exportCancel: () => call('exportCancel'),
     shellOpenFolder: p => call('shellOpenFolder', p),

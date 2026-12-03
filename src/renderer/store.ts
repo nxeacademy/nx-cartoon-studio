@@ -7,6 +7,23 @@ import { createSampleProject } from './sampleProject';
 
 export type ViewKey = 'home' | 'ai-director' | 'characters' | 'animation' | 'scenes' | 'editor' | 'audio' | 'assets' | 'templates' | 'export' | 'nvidia' | 'settings';
 
+/** Floating panels — FINAL scope (Boss, 2026-12-03, correction #2): ONLY
+ * NVIDIA AI and Export float over a blurred backdrop. Everything else —
+ * Media Library, Clip Properties, sidebars, Animation panel, Timeline,
+ * Preview — is DOCKED in the main layout. See FloatingPanel.tsx. */
+export type PanelId = 'nvidia' | 'export';
+
+export interface ExportHistoryEntry {
+  id: string; at: string; format: string; durationSec: number; outputPath: string; probeSummary: string;
+}
+
+export interface ExportRuntime {
+  status: 'idle' | 'rendering' | 'done' | 'error' | 'cancelled';
+  progress: number; stage: string; startedAt: number | null; elapsedSec: number;
+  message: string | null; outputPath: string | null;
+  history: ExportHistoryEntry[];
+}
+
 interface State {
   view: ViewKey;
   project: Project;
@@ -18,6 +35,20 @@ interface State {
   dirty: boolean;
   notice: string | null;
   canUndo: boolean; canRedo: boolean;
+  openPanel: PanelId | null;
+  setOpenPanel(p: PanelId | null): void;
+  keyframeRecord: boolean;
+  setKeyframeRecord(b: boolean): void;
+  sidePanelTab: 'animate' | 'properties';
+  setSidePanelTab(t: 'animate' | 'properties'): void;
+  setClipProps(id: string, patch: Partial<Clip['properties']>, commit?: boolean): void;
+  addTransformKeyframes(clipId: string, props: Partial<Record<'x' | 'y' | 'scale' | 'rotation' | 'opacity', number>>, atTime: number): void;
+  deleteKeyframe(clipId: string, keyframeId: string): void;
+  exportRt: ExportRuntime;
+  exportOutputPath: string | null;
+  setExportOutputPath(p: string | null): void;
+  startExport(): Promise<void>;
+  cancelExport(): Promise<void>;
   setView(v: ViewKey): void;
   setNotice(n: string | null): void;
   loadProject(p: Project): void;
@@ -53,10 +84,93 @@ export const useStore = create<State>((set, get) => {
     set({ project: { ...p, updatedAt: new Date().toISOString() }, dirty: true, canUndo: history.canUndo, canRedo: history.canRedo });
   };
   return {
-    view: 'editor',
+    view: 'home',
     project: createSampleProject(),
     selectedClipId: null, clipboard: null, playhead: 14, playing: false, pxPerSec: 28,
     dirty: false, notice: null, canUndo: false, canRedo: false,
+    openPanel: null,
+    setOpenPanel: p => set({ openPanel: p }),
+    keyframeRecord: false,
+    setKeyframeRecord: b => set({ keyframeRecord: b }),
+    sidePanelTab: 'animate',
+    setSidePanelTab: t => set({ sidePanelTab: t }),
+    setClipProps: (id, patch, doCommit = true) => {
+      const p = get().project;
+      const next = { ...p, clips: p.clips.map(c => c.id === id ? { ...c, properties: { ...c.properties, ...patch } } : c) };
+      if (doCommit) commit(next); else set({ project: next, dirty: true });
+    },
+    addTransformKeyframes: (clipId, props, atTime) => {
+      const p = get().project;
+      const clip = p.clips.find(c => c.id === clipId); if (!clip) return;
+      const t = Math.round(atTime * 100) / 100;
+      const kept = clip.keyframes.filter(k => !(Math.abs(k.time - t) < 0.001 && ['x', 'y', 'scale', 'rotation', 'opacity'].includes(k.property) && props[k.property as keyof typeof props] !== undefined));
+      const added = (Object.entries(props) as [string, number][]).map(([property, value]) => ({ id: uid(), time: t, property, value, easing: 'linear' }));
+      commit({ ...p, clips: p.clips.map(c => c.id === clipId ? { ...c, keyframes: [...kept, ...added].sort((a, b) => a.time - b.time) } : c) });
+    },
+    deleteKeyframe: (clipId, keyframeId) => {
+      const p = get().project;
+      commit({ ...p, clips: p.clips.map(c => c.id === clipId ? { ...c, keyframes: c.keyframes.filter(k => k.id !== keyframeId) } : c) });
+    },
+    exportOutputPath: null,
+    setExportOutputPath: p => set({ exportOutputPath: p }),
+    exportRt: { status: 'idle', progress: 0, stage: '', startedAt: null, elapsedSec: 0, message: null, outputPath: null, history: [] },
+    startExport: async () => {
+      const s = get();
+      if (s.exportRt.status === 'rendering') return;
+      const project = s.project;
+      const fmt = (project.settings.exportFormat || 'MP4').toUpperCase();
+      let outputPath = s.exportOutputPath;
+      if (!outputPath) {
+        const pick = await bridge().exportPickOutput(project.name, fmt);
+        if (!pick.ok || !pick.path) {
+          if (!bridge().isElectron) {
+            const r = await bridge().exportStart(project, {});
+            set({ exportRt: { ...get().exportRt, status: 'error', message: r.message } });
+          }
+          return;
+        }
+        outputPath = pick.path;
+        set({ exportOutputPath: outputPath });
+      }
+      const pick = { path: outputPath };
+      const startedAt = Date.now();
+      set({ exportRt: { ...get().exportRt, status: 'rendering', progress: 0, stage: 'Rendering', startedAt, elapsedSec: 0, message: null, outputPath: null } });
+      const timer = setInterval(() => {
+        const rt = get().exportRt;
+        if (rt.status !== 'rendering' || !rt.startedAt) { clearInterval(timer); return; }
+        set({ exportRt: { ...rt, elapsedSec: (Date.now() - rt.startedAt) / 1000 } });
+      }, 250);
+      const r = await bridge().exportStart(project, {
+        format: fmt, width: project.width, height: project.height, fps: project.fps,
+        quality: project.settings.exportQuality, outputPath: pick.path, audioBitrate: project.settings.exportAudioBitrate || '160k',
+      });
+      clearInterval(timer);
+      const rt = get().exportRt;
+      if (rt.status === 'cancelled') return; // cancelExport already recorded the outcome
+      if (r.ok) {
+        const probe = r.probe as { duration?: number } | undefined;
+        const dur = typeof probe?.duration === 'number' ? probe.duration : 0;
+        set({
+          exportRt: {
+            ...rt, status: 'done', progress: 100, stage: 'Done',
+            message: r.message, outputPath: r.outputPath || pick.path,
+            history: [{
+              id: uid(), at: new Date().toISOString(), format: fmt, durationSec: dur,
+              outputPath: r.outputPath || pick.path, probeSummary: r.message,
+            }, ...rt.history],
+          },
+          notice: 'Export finished and validated with ffprobe.',
+        });
+        if (project.settings.autoOpenFolder && r.outputPath) void bridge().shellOpenFolder(r.outputPath);
+      } else {
+        set({ exportRt: { ...rt, status: 'error', progress: 0, message: r.message } });
+      }
+    },
+    cancelExport: async () => {
+      const r = await bridge().exportCancel();
+      const rt = get().exportRt;
+      set({ exportRt: { ...rt, status: r.ok ? 'cancelled' : rt.status, progress: 0, message: r.ok ? 'Export cancelled.' : (r.message || rt.message) } });
+    },
     setView: v => set({ view: v }),
     setNotice: n => set({ notice: n }),
     loadProject: p => { history.clear(); set({ project: p, selectedClipId: null, playhead: 0, dirty: false, canUndo: false, canRedo: false }); },
@@ -163,6 +277,18 @@ export const useStore = create<State>((set, get) => {
     },
   };
 });
+
+// Single export-progress subscription feeding the store's export runtime —
+// the floating Export dialog, the right-stack teaser and any future surface
+// all read the same state (one pipeline, one source of truth).
+if (typeof window !== 'undefined') {
+  bridge().onExportProgress(p => {
+    const rt = useStore.getState().exportRt;
+    if (rt.status === 'rendering') {
+      useStore.setState({ exportRt: { ...rt, progress: p.percent, stage: p.stage || rt.stage } });
+    }
+  });
+}
 
 // Autosave recovery every 30s when dirty
 if (typeof window !== 'undefined') {

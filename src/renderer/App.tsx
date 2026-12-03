@@ -7,25 +7,28 @@ import {
   LogoPlay, NavAnimationIcon, BackgroundsIcon, EffectsIcon, TransitionsIcon, StickersIcon,
   CameraIcon, SnapIcon, ZoomIcon, StatusCheckIcon, InfoIcon,
 } from './icons';
-import { useStore, type ViewKey } from './store';
+import { useStore, type PanelId } from './store';
+import FloatingPanel, { type PanelVariant } from './FloatingPanel';
 import { bridge } from './bridge';
 import { AnimationPresetLibrary, LipSyncPanel, BlinkPanel, presetToClipKeyframes, tracksToClipKeyframes } from '../features/animation';
 import type { AnimationPreset, PropertyTrack } from '../features/animation';
-import type { AiSettings, Asset, Clip } from '@shared/types';
+import type { AiSettings, Asset, Clip, Project } from '@shared/types';
 import { FEATURE_FLAGS } from '@shared/types';
-import { clipsAtTime, formatTimecode, projectDuration } from '@shared/timeline';
+import { clipsAtTime, formatTimecode, projectDuration, sampleTransformProps } from '@shared/timeline';
 
-const NAV: { key: ViewKey; label: string; icon: React.ReactNode }[] = [
-  { key: 'home', label: 'Home', icon: <Home size={15} /> },
-  { key: 'ai-director', label: 'AI Director', icon: <Bot size={15} /> },
-  { key: 'characters', label: 'Character Studio', icon: <User size={15} /> },
-  { key: 'animation', label: 'Animation', icon: <NavAnimationIcon size={15} /> },
-  { key: 'scenes', label: 'Scene Builder', icon: <ImageIcon size={15} /> },
-  { key: 'editor', label: 'Video Editor', icon: <Film size={15} /> },
-  { key: 'audio', label: 'Audio', icon: <Music size={15} /> },
-  { key: 'assets', label: 'Asset Library', icon: <FolderOpen size={15} /> },
-  { key: 'templates', label: 'Templates', icon: <LayoutTemplate size={15} /> },
-  { key: 'export', label: 'Export', icon: <Rocket size={15} /> },
+/** Top nav (Boss's FINAL float scope, 2026-12-03 correction #2): studio
+ * modules are docked views; ONLY NVIDIA AI and Export open as floats. */
+const NAV: { view?: string; panel?: PanelId; label: string; icon: React.ReactNode }[] = [
+  { view: 'home', label: 'Home', icon: <Home size={15} /> },
+  { view: 'ai-director', label: 'AI Director', icon: <Bot size={15} /> },
+  { view: 'characters', label: 'Character Studio', icon: <User size={15} /> },
+  { view: 'animation', label: 'Animation', icon: <NavAnimationIcon size={15} /> },
+  { view: 'scenes', label: 'Scene Builder', icon: <ImageIcon size={15} /> },
+  { view: 'editor', label: 'Video Editor', icon: <Film size={15} /> },
+  { view: 'audio', label: 'Audio', icon: <Music size={15} /> },
+  { view: 'assets', label: 'Asset Library', icon: <FolderOpen size={15} /> },
+  { view: 'templates', label: 'Templates', icon: <LayoutTemplate size={15} /> },
+  { panel: 'export', label: 'Export', icon: <Rocket size={15} /> },
 ];
 
 function assetUrl(asset: Asset): string {
@@ -41,7 +44,7 @@ function thumbUrl(asset: Asset): string | null {
 
 /* ---------------- Top bar ---------------- */
 function TopBar() {
-  const { view, setView, project, dirty, newProject, loadProject, setNotice } = useStore();
+  const { view, setView, openPanel, setOpenPanel, project, dirty, newProject, loadProject, setNotice } = useStore();
   const [saving, setSaving] = useState(false);
   const save = async (saveAs: boolean) => {
     setSaving(true);
@@ -65,15 +68,19 @@ function TopBar() {
         </div>
       </div>
       <nav className="flex items-center gap-1 flex-1 overflow-x-auto">
-        {NAV.map(n => (
-          <button key={n.key} onClick={() => setView(n.key)}
-            className={`flex items-center gap-1 px-2.5 py-[7px] rounded-[9px] text-[11.8px] whitespace-nowrap ${view === n.key ? 'text-white font-semibold shadow-[0_4px_16px_rgba(124,58,237,.5)]' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`}
-            style={view === n.key ? { background: 'linear-gradient(135deg,#7C3AED,#4C1D95)' } : undefined}>
-            {n.icon}{n.label}
-          </button>
-        ))}
-        <button onClick={() => setView('nvidia')} className={`flex items-center gap-1 px-2.5 py-[7px] rounded-[9px] text-[11.8px] whitespace-nowrap ${view === 'nvidia' ? 'text-white font-semibold shadow-[0_4px_16px_rgba(124,58,237,.5)]' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`} style={view === 'nvidia' ? { background: 'linear-gradient(135deg,#7C3AED,#4C1D95)' } : undefined}><Cpu size={15} />NVIDIA AI</button>
-        <button onClick={() => setView('settings')} title="Application Settings" className={`flex items-center px-2 py-[7px] rounded-[9px] whitespace-nowrap ${view === 'settings' ? 'text-white' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`} style={view === 'settings' ? { background: 'linear-gradient(135deg,#7C3AED,#4C1D95)' } : undefined}><Settings size={17} /></button>
+        {NAV.map(n => {
+          const active = n.panel ? openPanel === n.panel : view === n.view;
+          return (
+            <button key={n.label} onClick={() => { if (n.panel) setOpenPanel(openPanel === n.panel ? null : n.panel); else if (n.view) setView(n.view as never); }}
+              title={n.panel ? `${n.label} — opens as a floating panel` : n.label}
+              className={`nx-stack-btn flex items-center gap-1 px-2.5 py-[7px] rounded-[9px] text-[11.8px] whitespace-nowrap ${active ? 'text-white font-semibold shadow-[0_4px_16px_rgba(124,58,237,.5)]' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`}
+              style={active ? { background: 'linear-gradient(135deg,#7C3AED,#4C1D95)' } : undefined}>
+              {n.icon}{n.label}
+            </button>
+          );
+        })}
+        <button onClick={() => setOpenPanel(openPanel === 'nvidia' ? null : 'nvidia')} title="NVIDIA AI — opens as a floating panel" className={`nx-stack-btn flex items-center gap-1 px-2.5 py-[7px] rounded-[9px] text-[11.8px] whitespace-nowrap ${openPanel === 'nvidia' ? 'text-white font-semibold shadow-[0_4px_16px_rgba(124,58,237,.5)]' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`} style={openPanel === 'nvidia' ? { background: 'linear-gradient(135deg,#7C3AED,#4C1D95)' } : undefined}><Cpu size={15} />NVIDIA AI</button>
+        <button onClick={() => setView('settings')} title="Application Settings" className={`nx-stack-btn flex items-center px-2 py-[7px] rounded-[9px] whitespace-nowrap ${view === 'settings' ? 'text-white' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`} style={view === 'settings' ? { background: 'linear-gradient(135deg,#7C3AED,#4C1D95)' } : undefined}><Settings size={17} /></button>
         <div className="flex items-center gap-1 ml-1 text-nx-muted" aria-hidden>
           <span className="w-6 text-center text-[13px] leading-none">─</span><span className="w-6 text-center text-[11px] leading-none">▢</span><span className="w-6 text-center text-[12px] leading-none">✕</span>
         </div>
@@ -152,7 +159,7 @@ function MediaLibrary() {
 
 /* ---------------- AI Auto Edit panel ---------------- */
 function AiAutoEditPanel() {
-  const { setView, setNotice, project, addAssets } = useStore();
+  const { setOpenPanel, setNotice, project, addAssets } = useStore();
   const [idea, setIdea] = useState('Create a funny Bangla cartoon about two friends in a village.');
   const [style, setStyle] = useState('Cartoon Style');
   const [busy, setBusy] = useState(false);
@@ -160,7 +167,7 @@ function AiAutoEditPanel() {
   const [ai, setAi] = useState<AiSettings | null>(null);
   useEffect(() => { void bridge().aiGetSettings().then(setAi); }, []);
   const generate = async () => {
-    if (!ai?.hasKey) { setResult(null); setNotice('NVIDIA AI is not configured — add an API key first.'); setView('nvidia'); return; }
+    if (!ai?.hasKey) { setResult(null); setNotice('NVIDIA AI is not configured — add an API key first.'); setOpenPanel('nvidia'); return; }
     setBusy(true); setResult(null);
     const r = await bridge().aiGeneratePlan(idea, style);
     setBusy(false);
@@ -203,7 +210,7 @@ function AiAutoEditPanel() {
         <div className="rounded-lg border border-yellow-500/40 bg-yellow-500/10 p-2.5 text-[12px] leading-relaxed">
           <span className="flex items-center gap-1 font-medium text-yellow-300"><AlertTriangle size={13} /> AI is not configured</span>
           <p className="text-nx-muted mt-1">No NVIDIA API key is saved, so generation is disabled — nothing is faked. Add your key and test the connection to enable it.</p>
-          <button onClick={() => setView('nvidia')} className="mt-2 px-2.5 py-1.5 rounded bg-nx-primary text-white text-[12px] flex items-center gap-1"><KeyRound size={12} /> Open NVIDIA Settings</button>
+          <button onClick={() => setOpenPanel('nvidia')} className="mt-2 px-2.5 py-1.5 rounded bg-nx-primary text-white text-[12px] flex items-center gap-1"><KeyRound size={12} /> Open NVIDIA Settings</button>
         </div>
       )}
       {ai?.hasKey && ai.lastTest && (
@@ -266,6 +273,34 @@ function Preview() {
     return () => cancelAnimationFrame(rafRef.current);
   }, [playing]);
 
+  // Drag a character directly in the preview: live transform update, and
+  // with keyframe-record ON the drop writes x/y keyframes at the playhead.
+  const dragCharRef = useRef<{ clipId: string; startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const onCharMouseDown = (e: React.MouseEvent, clip: Clip) => {
+    e.stopPropagation();
+    useStore.getState().select(clip.id);
+    const st = useStore.getState();
+    const eff = sampleTransformProps(clip, st.playhead);
+    dragCharRef.current = { clipId: clip.id, startX: e.clientX, startY: e.clientY, origX: eff.x, origY: eff.y };
+    const onMove = (ev: MouseEvent) => {
+      const d = dragCharRef.current; if (!d) return;
+      useStore.getState().setClipProps(d.clipId, { x: Math.round(d.origX + (ev.clientX - d.startX)), y: Math.round(d.origY + (ev.clientY - d.startY)) }, false);
+    };
+    const onUp = () => {
+      const d = dragCharRef.current; dragCharRef.current = null;
+      window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp);
+      if (!d) return;
+      const s2 = useStore.getState();
+      const c2 = s2.project.clips.find(c => c.id === d.clipId);
+      s2.setProjectSettings({}); // commit one history entry for the drag
+      if (s2.keyframeRecord && c2) {
+        s2.addTransformKeyframes(d.clipId, { x: c2.properties.x, y: c2.properties.y }, s2.playhead);
+        s2.setNotice(`Keyframe recorded at ${s2.playhead.toFixed(2)}s — x/y on "${c2.name}".`);
+      }
+    };
+    window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp);
+  };
+
   const fullscreen = () => { if (wrapRef.current) void wrapRef.current.requestFullscreen?.(); };
   const snapshot = () => {
     const v = videoRef.current;
@@ -303,19 +338,21 @@ function Preview() {
       </div>
       <div ref={wrapRef} className="flex-1 flex items-center justify-center bg-black/40 px-3 min-h-[220px]">
         <div className="relative bg-[#141038] overflow-hidden rounded-md shadow-2xl" style={{ aspectRatio: `${project.width}/${project.height}`, maxHeight: '100%', width: 'min(100%, calc((100vh - 430px) * 16 / 9))', minWidth: 320 }}>
-          {videoClip && assetOf(videoClip) && (
+          {videoClip && assetOf(videoClip) && (() => { const vp = sampleTransformProps(videoClip, playhead); return (
             <video ref={videoRef} src={assetUrl(assetOf(videoClip)!)} className="absolute inset-0 w-full h-full object-contain"
-              style={{ transform: `translate(${videoClip.properties.x}px, ${videoClip.properties.y}px) scale(${videoClip.properties.scale}) rotate(${videoClip.properties.rotation}deg)` }} />
-          )}
-          {!videoClip && imageClip && assetOf(imageClip) && (
+              style={{ transform: `translate(${vp.x}px, ${vp.y}px) scale(${vp.scale}) rotate(${vp.rotation}deg)`, opacity: vp.opacity }} />
+          ); })()}
+          {!videoClip && imageClip && assetOf(imageClip) && (() => { const ip = sampleTransformProps(imageClip, playhead); return (
             <img src={assetUrl(assetOf(imageClip)!)} alt={imageClip.name} className="absolute inset-0 w-full h-full object-cover"
-              style={{ opacity: imageClip.properties.opacity }} />
-          )}
-          {!videoClip && active.filter(c => c.type === 'character').map(c => assetOf(c) ? (
+              style={{ opacity: ip.opacity, transform: `translate(${ip.x}px, ${ip.y}px) scale(${ip.scale}) rotate(${ip.rotation}deg)` }} />
+          ); })()}
+          {!videoClip && active.filter(c => c.type === 'character').map(c => assetOf(c) ? (() => { const cp = sampleTransformProps(c, playhead); return (
             <img key={c.id} src={thumbUrl(assetOf(c)!) || assetUrl(assetOf(c)!)} alt={c.name}
-              className="absolute rounded-lg shadow-xl pointer-events-none"
-              style={{ height: '46%', left: `${18 + (c.start * 13) % 52}%`, bottom: '4%', opacity: c.properties.opacity, transform: `translate(${c.properties.x}px, ${c.properties.y}px) scale(${c.properties.scale}) rotate(${c.properties.rotation}deg)` }} />
-          ) : null)}
+              onMouseDown={e => onCharMouseDown(e, c)}
+              title={`${c.name} — drag to move${useStore.getState().keyframeRecord ? ' (keyframe record ON: drop writes a keyframe)' : ''}`}
+              className={`absolute rounded-lg shadow-xl cursor-move ${selectedClipId === c.id ? 'ring-2 ring-violet-300 shadow-[0_0_16px_rgba(139,92,246,.8)]' : ''}`}
+              style={{ height: '46%', left: `${18 + (c.start * 13) % 52}%`, bottom: '4%', opacity: cp.opacity, transform: `translate(${cp.x}px, ${cp.y}px) scale(${cp.scale})${cp.flipX ? ' scaleX(-1)' : ''} rotate(${cp.rotation}deg)` }} />
+          ); })() : null)}
           {!videoClip && !imageClip && (
             <div className="absolute inset-0 flex flex-col items-center justify-center text-nx-muted gap-2 p-6 text-center">
               <Film size={34} />
@@ -472,9 +509,10 @@ function Timeline() {
           </div>
           {project.tracks.map(track => (
             <div key={track.id} className="flex border-b border-nx-border/60">
-              <div className="w-[124px] shrink-0 flex items-center gap-1 px-2 h-[38px] bg-[#12173A] border-r border-nx-border sticky left-0 z-10">
+              <div className="w-[124px] shrink-0 flex items-center gap-1 px-2 h-[38px] bg-[#12173A] border-r border-nx-border sticky left-0 z-10"
+                style={{ boxShadow: `inset 3px 0 0 ${track.kind === 'audio' ? '#16B9FE' : track.kind === 'text' ? '#2DD4BF' : track.kind === 'effect' ? '#C084FC' : track.kind === 'character' ? '#8B5CF6' : '#60A5FA'}` }}>
                 <button onClick={() => s.toggleTrack(track.id, 'visible')} title="Toggle visibility">{track.visible ? <Eye size={15} /> : <EyeOff size={15} className="opacity-50" />}</button>
-                <span className="text-[11.5px] flex-1 truncate flex items-center gap-1">{track.kind === 'audio' ? <Music size={13} /> : track.kind === 'text' ? <Type size={13} /> : track.kind === 'effect' ? <Sparkles size={13} /> : track.kind === 'character' ? <User size={13} /> : <Film size={13} />}{track.name}</span>
+                <span className="text-[11.5px] font-medium flex-1 truncate flex items-center gap-1">{track.kind === 'audio' ? <Music size={13} /> : track.kind === 'text' ? <Type size={13} /> : track.kind === 'effect' ? <Sparkles size={13} /> : track.kind === 'character' ? <User size={13} /> : <Film size={13} />}{track.name}</span>
                 <button onClick={() => s.toggleTrack(track.id, 'locked')} title="Lock track">{track.locked ? <Lock size={13} /> : <LockOpen size={13} className="opacity-60" />}</button>
               </div>
               <div className="relative flex-1 h-[38px]" onMouseDown={e => { if (e.target === e.currentTarget) s.setPlayhead(timeFromEvent(e)); }}>
@@ -488,7 +526,9 @@ function Timeline() {
                   const thumb = asset ? (thumbUrl(asset) || (asset.kind !== 'audio' ? assetUrl(asset) : null)) : null;
                   return (
                     <div key={clip.id} onMouseDown={e => onClipMouseDown(e, clip, 'move')}
-                      className={`absolute top-[4px] h-[30px] rounded-[6px] border overflow-hidden select-none ${s.selectedClipId === clip.id ? 'border-white shadow-[0_0_10px_rgba(255,255,255,.35)]' : 'border-black/50'} ${track.visible ? '' : 'opacity-40'}`}
+                      onDoubleClick={() => s.setSidePanelTab('properties')}
+                      title={`${clip.name} — drag to move, edges to trim, double-click to show the docked Properties panel`}
+                      className={`absolute top-[4px] h-[30px] rounded-[8px] border overflow-hidden select-none transition-shadow ${s.selectedClipId === clip.id ? 'border-white z-10 shadow-[0_0_0_1.5px_rgba(255,255,255,.85),0_0_14px_rgba(139,92,246,.75)]' : 'border-white/25 shadow-[inset_0_0_0_1px_rgba(255,255,255,.12),0_1px_3px_rgba(0,0,0,.45)]'} ${track.visible ? '' : 'opacity-40'}`}
                       style={{ left: clip.start * pxPerSec, width: Math.max(14, clip.duration * pxPerSec), background: fills[clip.type] || '#232A5E' }}>
                       <div className="absolute left-0 top-0 bottom-0 w-[7px] cursor-ew-resize z-20" onMouseDown={e => onTrimDown(e, clip, 'start')} />
                       <div className="absolute right-0 top-0 bottom-0 w-[7px] cursor-ew-resize z-20" onMouseDown={e => onTrimDown(e, clip, 'end')} />
@@ -519,7 +559,7 @@ function Timeline() {
               </div>
             </div>
           ))}
-          <div className="absolute top-0 bottom-0 z-30 pointer-events-none" style={{ left: 124 + playhead * pxPerSec }}>
+          <div className="absolute top-0 bottom-0 z-30 pointer-events-none" style={{ left: 124 + playhead * pxPerSec, transition: 'left .07s linear' }}>
             <div className="w-[2px] h-full bg-[#38BDF8] shadow-[0_0_8px_rgba(56,189,248,.9)]" />
             <div className="w-[11px] h-[11px] bg-[#38BDF8] rotate-45 -ml-[4.5px] mt-[1px] rounded-[2px] shadow-[0_0_8px_rgba(56,189,248,.9)]" />
           </div>
@@ -647,206 +687,290 @@ function NvidiaPanel({ compact }: { compact?: boolean }) {
 
 function map2(r: string): string { return ({ '480p': '854×480', '720p': '1280×720', '1080p': '1920×1080', '1440p': '2560×1440', '4K': '3840×2160' } as Record<string, string>)[r] || r; }
 
-function ExportPanel({ dense }: { dense?: boolean }) {
-  const { project, setNotice, setProjectSettings } = useStore();
-  const [autoOpen, setAutoOpen] = useState(true);
-  const [progress, setProgress] = useState<number | null>(null);
-  const [result, setResult] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => bridge().onExportProgress(p => setProgress(p.percent)), []);
-  const start = async () => {
-    const pick = await bridge().exportPickOutput(project.name);
-    if (!pick.ok || !pick.path) { if (!bridge().isElectron) { const r = await bridge().exportStart(project, {}); setResult(r.message); } return; }
-    setBusy(true); setProgress(0); setResult(null);
-    const r = await bridge().exportStart(project, { format: 'MP4', width: project.width, height: project.height, fps: project.fps, quality: project.settings.exportQuality, outputPath: pick.path });
-    setBusy(false); setProgress(r.ok ? 100 : null);
-    setResult(r.ok ? `${r.message} File: ${r.outputPath}` : `Export failed: ${r.message}`);
-    if (r.ok && r.outputPath) setNotice('Export finished and validated with ffprobe.');
-  };
-  const cancel = async () => { const r = await bridge().exportCancel(); setBusy(false); setProgress(null); setResult(r.ok ? 'Export cancelled.' : r.message || ''); };
+const RES_MAP: Record<string, [number, number]> = { '480p': [854, 480], '720p': [1280, 720], '1080p': [1920, 1080], '1440p': [2560, 1440], '4K': [3840, 2160] };
+export const EXPORT_FORMATS = ['MP4', 'MOV', 'WebM', 'GIF'];
+
+/** Shared export settings fields — bound to project.settings in the store,
+ * so the floating Export dialog and every summary stay in sync. All formats
+ * listed are genuinely produced by the FFmpeg graph (exportGraph.ts). */
+function ExportSettingsFields() {
+  const { project, setProjectSettings, setExportOutputPath } = useStore();
+  const st = project.settings;
+  const patch = (p: Partial<Project['settings']>) => setProjectSettings({ settings: { ...st, ...p } });
+  const resLabel = RES_MAP[st.resolutionLabel] ? st.resolutionLabel : 'Custom';
+  const fieldCls = "nx-field px-2 py-[6px] text-[12px] w-[168px]";
   return (
-    <div className="flex flex-col gap-2">
-      <button onClick={start} disabled={busy} className="nx-btn-export w-full py-[10px] rounded-[11px] text-white font-bold text-[15px] flex items-center justify-center gap-2"><Rocket size={19} />{busy ? 'Rendering…' : 'Export Video'}</button>
-      {progress !== null && (
-        <div>
-          <div className="h-2 rounded bg-nx-panel3 overflow-hidden"><div className="h-full bg-nx-primary transition-all" style={{ width: `${progress}%` }} /></div>
-          <div className="flex justify-between items-center mt-1"><span className="text-[11px] text-nx-muted">{progress}%</span>
-            <button onClick={cancel} className="text-[11.5px] text-red-300 flex items-center gap-1"><X size={12} /> Cancel render</button></div>
+    <div className="flex flex-col gap-2 text-[12.5px]">
+      <label className="flex items-center justify-between gap-2"><span className="flex items-center gap-1.5 text-nx-muted"><FileVideo size={14} /> Format</span>
+        <select value={st.exportFormat} onChange={e => { patch({ exportFormat: e.target.value }); setExportOutputPath(null); }} className={fieldCls}>
+          {EXPORT_FORMATS.map(f => <option key={f}>{f}</option>)}
+        </select></label>
+      <label className="flex items-center justify-between gap-2"><span className="flex items-center gap-1.5 text-nx-muted"><Maximize size={14} /> Resolution</span>
+        <select value={resLabel} onChange={e => {
+          const v = e.target.value;
+          if (v === 'Custom') { patch({ resolutionLabel: 'Custom' }); return; }
+          const [w, h] = RES_MAP[v]; setProjectSettings({ settings: { ...st, resolutionLabel: v }, width: w, height: h });
+        }} className={fieldCls}>
+          {Object.keys(RES_MAP).map(r => <option key={r} value={r}>{r} ({map2(r)})</option>)}
+          <option value="Custom">Custom ({project.width}×{project.height})</option>
+        </select></label>
+      {resLabel === 'Custom' && (
+        <div className="flex items-center justify-end gap-1.5 text-nx-muted">
+          <input type="number" min={16} max={7680} value={project.width} onChange={e => setProjectSettings({ width: Math.max(16, parseInt(e.target.value) || 16) })} className="nx-field px-2 py-[5px] w-[76px]" aria-label="Custom width" />
+          <span>×</span>
+          <input type="number" min={16} max={4320} value={project.height} onChange={e => setProjectSettings({ height: Math.max(16, parseInt(e.target.value) || 16) })} className="nx-field px-2 py-[5px] w-[76px]" aria-label="Custom height" />
         </div>
       )}
-      <div className="font-semibold text-[13px] mt-1">Export Settings</div>
-      <div className="flex flex-col gap-1.5 text-[12px]">
-        <label className="flex items-center justify-between gap-2">Format:
-          <select value={project.settings.exportFormat} onChange={e => setProjectSettings({ settings: { ...project.settings, exportFormat: e.target.value } })} className="nx-field px-2 py-[5px] text-[11.5px] w-[146px]">
-            {['MP4', 'MOV', 'WebM', 'GIF'].map(f => <option key={f}>{f}</option>)}
+      <label className="flex items-center justify-between gap-2"><span className="flex items-center gap-1.5 text-nx-muted"><Film size={14} /> Frame rate</span>
+        <select value={project.fps} onChange={e => setProjectSettings({ fps: parseInt(e.target.value) })} className={fieldCls}>
+          {[24, 25, 30, 50, 60].map(f => <option key={f} value={f}>{f} FPS</option>)}
+        </select></label>
+      <label className="flex items-center justify-between gap-2"><span className="flex items-center gap-1.5 text-nx-muted"><Gauge size={14} /> Quality</span>
+        <select value={st.exportQuality} onChange={e => patch({ exportQuality: e.target.value })} className={fieldCls}>
+          {['Low', 'Medium', 'High'].map(q => <option key={q}>{q}</option>)}
+        </select></label>
+      {st.exportFormat !== 'GIF' && (
+        <label className="flex items-center justify-between gap-2"><span className="flex items-center gap-1.5 text-nx-muted"><Volume2 size={14} /> Audio bitrate</span>
+          <select value={st.exportAudioBitrate || '160k'} onChange={e => patch({ exportAudioBitrate: e.target.value })} className={fieldCls}>
+            {['96k', '128k', '160k', '192k', '256k', '320k'].map(b => <option key={b} value={b}>{b}</option>)}
           </select></label>
-        <label className="flex items-center justify-between gap-2">Resolution:
-          <select value={project.settings.resolutionLabel} onChange={e => {
-            const map: Record<string, [number, number]> = { '480p': [854, 480], '720p': [1280, 720], '1080p': [1920, 1080], '1440p': [2560, 1440], '4K': [3840, 2160] };
-            const [w, h] = map[e.target.value]; setProjectSettings({ settings: { ...project.settings, resolutionLabel: e.target.value }, width: w, height: h });
-          }} className="nx-field px-2 py-[5px] text-[11.5px] w-[146px]">
-            {['480p', '720p', '1080p', '1440p', '4K'].map(r => <option key={r} value={r}>{r} ({map2(r)})</option>)}
-          </select></label>
-        <label className="flex items-center justify-between gap-2">FPS:
-          <select value={project.fps} onChange={e => setProjectSettings({ fps: parseInt(e.target.value) })} className="nx-field px-2 py-[5px] text-[11.5px] w-[146px]">
-            {[24, 25, 30, 50, 60].map(f => <option key={f} value={f}>{f} FPS</option>)}
-          </select></label>
-        <label className="flex items-center justify-between gap-2">Quality:
-          <select value={project.settings.exportQuality} onChange={e => setProjectSettings({ settings: { ...project.settings, exportQuality: e.target.value } })} className="nx-field px-2 py-[5px] text-[11.5px] w-[146px]">
-            {['Low', 'Medium', 'High'].map(q => <option key={q}>{q}</option>)}
-          </select></label>
-        <label className="flex items-center gap-2 mt-0.5 cursor-pointer">
-          <input type="checkbox" checked={autoOpen} onChange={e => setAutoOpen(e.target.checked)} className="accent-[#2563EB] w-[15px] h-[15px]" />
-          Auto Open Output Folder</label>
-        <span className="flex items-center gap-1.5 mt-0.5 font-semibold text-green-400"><Check size={15} /> Ready to Export!</span>
-        {!dense && <span className="text-nx-muted">Timeline duration: <b className="text-white">{projectDuration(project).toFixed(2)}s</b> · {project.width}×{project.height}</span>}
-      </div>
-      {result && <div className={`rounded-lg border p-2.5 text-[12px] leading-relaxed ${result.startsWith('Export failed') ? 'border-red-500/40 bg-red-500/10' : 'border-nx-border bg-nx-panel2'}`}>{result}
-        {result.includes('File:') && bridge().isElectron && <button className="block mt-1.5 underline" onClick={() => bridge().shellOpenFolder(result.split('File:')[1].trim())}>Open output folder</button>}
-      </div>}
-      {!dense && <p className="text-[11px] text-nx-muted leading-relaxed">Pipeline: video-track clips are trimmed and concatenated at project resolution, text clips are burned in with drawtext, and the first audio-track clip is mixed in. Output is validated with ffprobe before success is shown.</p>}
+      )}
+      {st.exportFormat === 'GIF' && <p className="text-[11.5px] text-nx-muted">GIF exports video only — no audio track.</p>}
+      <label className="flex items-center gap-2 mt-0.5 cursor-pointer">
+        <input type="checkbox" checked={st.autoOpenFolder} onChange={e => patch({ autoOpenFolder: e.target.checked })} className="accent-[#2563EB] w-[15px] h-[15px]" />
+        Auto Open Output Folder</label>
     </div>
   );
 }
 
-function RightPanel() {
-  const [showProps, setShowProps] = useState(false);
+/** The floating Export Studio — rendered inside the FloatingPanel system.
+ * Uses ONLY the store's export runtime (startExport/cancelExport), which
+ * drives the existing main-process FFmpeg pipeline + ffprobe validation. */
+function ExportDialog() {
+  const { project, playhead, exportRt, startExport, cancelExport, exportOutputPath, setExportOutputPath, setNotice } = useStore();
+  const [fileName, setFileName] = useState(project.name || 'export');
+  const [logOpen, setLogOpen] = useState(false);
+  const dur = projectDuration(project);
+  const empty = project.clips.length === 0;
+  const rendering = exportRt.status === 'rendering';
+  const active = clipsAtTime(project, playhead);
+  const frameClip = active.find(c => c.type === 'video' || c.type === 'image');
+  const frameAsset = frameClip ? project.assets.find(a => a.id === frameClip.assetId) : undefined;
+  const thumb = frameAsset ? (thumbUrl(frameAsset) || assetUrl(frameAsset)) : null;
+  const fmt = (project.settings.exportFormat || 'MP4').toUpperCase();
+  const ext = fmt === 'MOV' ? 'mov' : fmt === 'WEBM' ? 'webm' : fmt === 'GIF' ? 'gif' : 'mp4';
+
+  const chooseOutput = async () => {
+    const pick = await bridge().exportPickOutput(fileName || project.name, fmt);
+    if (pick.ok && pick.path) setExportOutputPath(pick.path);
+    else if (!bridge().isElectron) setNotice('Output picker needs the desktop app — in browser preview, Start Export reports the real limitation.');
+  };
+
   return (
-    <aside className="w-[252px] shrink-0 flex flex-col gap-0 overflow-y-auto pr-1.5 py-1.5 min-h-0">
-      <div className="nx-panel p-3">
-        <NvidiaPanel compact />
+    <div className="p-4 flex flex-col gap-4">
+      <div className="flex gap-4">
+        <div className="w-[248px] shrink-0 flex flex-col gap-2">
+          <div className="rounded-xl overflow-hidden border border-[#3A3490] bg-black/50 aspect-video flex items-center justify-center">
+            {thumb ? <img src={thumb} alt="Current frame preview" className="w-full h-full object-cover" />
+              : <span className="text-nx-muted text-[11.5px] px-3 text-center">No video/image frame at the playhead</span>}
+          </div>
+          <div className="text-[12px] text-nx-muted leading-relaxed">
+            <div><b className="text-white">{project.name}</b></div>
+            <div>Duration: {dur.toFixed(2)}s · Output: {project.width}×{project.height} @ {project.fps} FPS</div>
+            <div>Tracks: {project.tracks.map(t => `${t.name} (${project.clips.filter(c => c.trackId === t.id).length})`).join(' · ')}</div>
+            <div>{project.clips.length} clip(s) · {project.assets.length} asset(s)</div>
+          </div>
+        </div>
+        <div className="flex-1 min-w-0 flex flex-col gap-3">
+          <ExportSettingsFields />
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12px] text-nx-muted">Output file</span>
+            <div className="flex gap-1.5">
+              <input value={fileName} onChange={e => setFileName(e.target.value)} className="nx-field px-2 py-[6px] text-[12px] flex-1 min-w-0" aria-label="Output file name" />
+              <span className="text-nx-muted self-center text-[12px]">.{ext}</span>
+              <button onClick={chooseOutput} className="px-2.5 py-1.5 rounded-lg bg-nx-panel3 text-[12px] flex items-center gap-1 hover:bg-[#2C3570]"><FolderOpen size={13} /> Choose…</button>
+            </div>
+            <span className="text-[11px] text-nx-muted truncate">{exportOutputPath || 'No output file chosen yet — Start Export will ask where to save.'}</span>
+          </div>
+        </div>
       </div>
-      <div className="nx-panel p-3 mt-1.5">
-        <ExportPanel dense />
-      </div>
-      <button onClick={() => setShowProps(!showProps)} className="nx-panel mt-1.5 px-3 py-2 text-left text-[12px] font-semibold flex items-center justify-between">
-        Clip Properties <span className="text-nx-muted">{showProps ? '▴' : '▾'}</span>
+
+      {empty && <div className="rounded-lg border border-yellow-500/40 bg-yellow-500/10 p-2.5 text-[12px] text-yellow-200 flex items-center gap-2"><AlertTriangle size={14} /> Timeline is empty — add clips before exporting. Export is disabled.</div>}
+
+      {rendering && (
+        <div>
+          <div className="h-2.5 rounded-full bg-nx-panel3 overflow-hidden"><div className="h-full transition-all duration-300" style={{ width: `${exportRt.progress}%`, background: 'linear-gradient(90deg,#8B2FF7,#2563EB)' }} /></div>
+          <div className="flex justify-between items-center mt-1.5 text-[11.5px] text-nx-muted">
+            <span>{exportRt.stage} — {exportRt.progress}% · elapsed {exportRt.elapsedSec.toFixed(1)}s</span>
+            <button onClick={() => void cancelExport()} className="text-red-300 flex items-center gap-1 font-semibold"><X size={12} /> Cancel render</button>
+          </div>
+        </div>
+      )}
+
+      {exportRt.status === 'done' && exportRt.message && (
+        <div className="rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-[12.5px] leading-relaxed">
+          <span className="flex items-center gap-1.5 font-semibold text-green-300"><Check size={15} /> Export validated with ffprobe</span>
+          <div className="mt-1">{exportRt.message}</div>
+          {exportRt.outputPath && <div className="text-nx-muted truncate">{exportRt.outputPath}</div>}
+          {exportRt.outputPath && bridge().isElectron && <button className="mt-1.5 underline" onClick={() => bridge().shellOpenFolder(exportRt.outputPath!)}>Open output folder</button>}
+        </div>
+      )}
+      {exportRt.status === 'error' && exportRt.message && (
+        <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-[12.5px] leading-relaxed">{exportRt.message}</div>
+      )}
+      {exportRt.status === 'cancelled' && (
+        <div className="rounded-lg border border-nx-border bg-nx-panel2 p-3 text-[12.5px]">Export cancelled — the render process was stopped.</div>
+      )}
+
+      <button onClick={() => setLogOpen(o => !o)} className="text-left text-[11.5px] text-nx-muted hover:text-white">{logOpen ? '▾' : '▸'} Render log</button>
+      {logOpen && (
+        <div className="rounded-lg bg-black/40 border border-nx-border p-2.5 text-[11px] font-mono text-nx-muted max-h-[110px] overflow-y-auto">
+          {exportRt.status === 'idle' && 'No render yet this session.'}
+          {rendering && `${exportRt.stage}: ${exportRt.progress}% (elapsed ${exportRt.elapsedSec.toFixed(1)}s)`}
+          {(exportRt.status === 'done' || exportRt.status === 'error' || exportRt.status === 'cancelled') && (exportRt.message || exportRt.status)}
+        </div>
+      )}
+
+      {exportRt.history.length > 0 && (
+        <div>
+          <div className="font-semibold text-[12.5px] mb-1.5">Export history (this session)</div>
+          <div className="flex flex-col gap-1.5">
+            {exportRt.history.map(h => (
+              <div key={h.id} className="flex items-center gap-2 rounded-lg border border-nx-border bg-nx-panel2 px-2.5 py-1.5 text-[11.5px]">
+                <Check size={13} className="text-green-400 shrink-0" />
+                <span className="font-semibold">{h.format}</span>
+                <span className="text-nx-muted">{h.durationSec ? `${h.durationSec.toFixed(2)}s` : ''} · {new Date(h.at).toLocaleTimeString()}</span>
+                <span className="truncate text-nx-muted flex-1">{h.outputPath}</span>
+                {bridge().isElectron && <button className="underline shrink-0" onClick={() => bridge().shellOpenFolder(h.outputPath)}>Open folder</button>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <button onClick={() => void startExport()} disabled={rendering || empty}
+        className="nx-btn-export w-full py-3 rounded-[12px] text-white font-bold text-[15.5px] flex items-center justify-center gap-2">
+        <Rocket size={19} />{rendering ? `Rendering… ${exportRt.progress}%` : 'Start Export'}
       </button>
-      {showProps && <div className="nx-panel p-3 mt-1.5"><PropertiesPanel /></div>}
-    </aside>
+      <p className="text-[11px] text-nx-muted leading-relaxed">Pipeline: video-track clips are trimmed and concatenated at the output resolution, text clips are burned in with drawtext, and the first audio-track clip is mixed in (except GIF, which is video-only). Success is shown only after ffprobe validates the output file.</p>
+    </div>
   );
 }
 
-/* ---------------- Views ---------------- */
 function PhasePlaceholder({ title, flagKey }: { title: string; flagKey: keyof typeof FEATURE_FLAGS }) {
   const flag = FEATURE_FLAGS[flagKey];
   return (
-    <div className="flex-1 flex items-center justify-center p-8">
-      <div className="max-w-[520px] bg-nx-panel border border-nx-border rounded-2xl p-6 text-center">
+    <div className="flex-1 flex items-start justify-center p-8 overflow-y-auto">
+      <div className="rounded-2xl border border-nx-border bg-nx-panel2 p-5 text-center">
         <Gauge size={30} className="mx-auto text-nx-primary2" />
-        <h2 className="text-lg font-bold mt-3">{title}</h2>
-        <p className="text-[13px] text-nx-muted mt-2 leading-relaxed">This module is scheduled for <b className="text-white">Phase {flag.phase}</b> and is behind a feature flag (<code>{flagKey}: disabled</code>). It is intentionally not shipped with fake controls. The Phase 1–3 core — project engine, multitrack timeline, preview, NVIDIA connection test and FFmpeg export — is fully working in the Video Editor.</p>
+        <h2 className="text-[15px] font-bold mt-3">{title}</h2>
+        <p className="text-[12.5px] text-nx-muted mt-2 leading-relaxed">This module is scheduled for <b className="text-white">Phase {flag.phase}</b> and is behind a feature flag (<code>{flagKey}: disabled</code>). It is intentionally not shipped with fake controls. Everything that IS built — project engine, multitrack timeline, preview, animation module, NVIDIA connection test and FFmpeg export — works in the editor behind this panel.</p>
       </div>
     </div>
   );
 }
 
-function HomeView() {
-  const { loadProject, setView, newProject, project } = useStore();
+/** Premium Welcome / Home view (Boss-approved improvement, 2026-12-03):
+ * gradient hero in the reference art direction + recent projects. Opens on
+ * app start (store default openPanel: 'home') and from the Home nav button. */
+function HomePanel() {
+  const { loadProject, setOpenPanel, setView, newProject, project } = useStore();
   const [recent, setRecent] = useState<{ id: string; name: string; filePath: string; updatedAt: string }[]>([]);
-  const [perf, setPerf] = useState<Record<string, unknown> | null>(null);
-  useEffect(() => { void bridge().recentList().then(setRecent); void bridge().perfStats().then(setPerf); }, []);
+  useEffect(() => { void bridge().recentList().then(setRecent); }, []);
   return (
-    <div className="flex-1 overflow-y-auto p-6">
-      <h1 className="text-xl font-bold">Welcome to NX Cartoon Studio</h1>
-      <p className="text-nx-muted text-[13px] mt-1">Create. Animate. Edit. Produce. — Phase 1–3 core build.</p>
-      <div className="flex gap-2 mt-4">
-        <button className="px-4 py-2.5 rounded-lg bg-nx-primary text-white text-[13px]" onClick={() => { newProject(); setView('editor'); }}>New Project</button>
-        <button className="px-4 py-2.5 rounded-lg bg-nx-panel3 text-[13px]" onClick={async () => { const r = await bridge().projectOpen(); if (r.ok && r.project) { loadProject(r.project); setView('editor'); } }}>Open Project (.nxcs)</button>
-      </div>
-      <h2 className="font-semibold mt-6 mb-2 text-[14px]">Recent Projects</h2>
-      {recent.length === 0 && <p className="text-nx-muted text-[13px]">No saved projects yet. Save a project and it will appear here (persisted index in the app data folder).</p>}
-      <div className="flex flex-col gap-2 max-w-[640px]">
-        {recent.map(r => (
-          <div key={r.id + r.filePath} className="bg-nx-panel border border-nx-border rounded-xl px-4 py-3 flex items-center justify-between">
-            <div><div className="text-[13.5px] font-medium">{r.name}</div><div className="text-[11px] text-nx-muted truncate max-w-[440px]">{r.filePath} · {new Date(r.updatedAt).toLocaleString()}</div></div>
-            <span className="text-[11px] text-nx-muted">Reopen via Open in the top bar</span>
+    <div>
+      <div className="relative overflow-hidden px-5 py-6" style={{ background: 'linear-gradient(120deg,#2A1065 0%,#4C1D95 38%,#1D4ED8 100%)' }}>
+        <div className="absolute -right-8 -top-10 w-48 h-48 rounded-full" style={{ background: 'radial-gradient(circle, rgba(167,139,250,.5), transparent 70%)' }} />
+        <div className="flex items-center gap-3 relative">
+          <LogoPlay size={46} />
+          <div>
+            <div className="text-[19px] font-extrabold leading-tight">Welcome to NX Cartoon Studio</div>
+            <div className="text-[12px] text-white/75">Create. Animate. Edit. Produce. — pick up where you left off, or start something new.</div>
           </div>
-        ))}
+        </div>
+        <div className="flex gap-2 mt-4 relative">
+          <button className="px-4 py-2.5 rounded-lg bg-white text-[#2A1065] font-bold text-[13px] shadow-lg hover:brightness-110 transition" onClick={() => { newProject(); setView('editor'); }}>New Project</button>
+          <button className="px-4 py-2.5 rounded-lg bg-white/15 border border-white/35 text-white text-[13px] hover:bg-white/25 transition" onClick={async () => { const r = await bridge().projectOpen(); if (r.ok && r.project) { loadProject(r.project); setView('editor'); } }}>Open Project (.nxcs)</button>
+          <button className="px-4 py-2.5 rounded-lg bg-white/15 border border-white/35 text-white text-[13px] hover:bg-white/25 transition" onClick={() => setOpenPanel('export')}>Export Studio</button>
+        </div>
       </div>
-      <h2 className="font-semibold mt-6 mb-2 text-[14px]">Current Project</h2>
-      <p className="text-[13px] text-nx-muted">{project.name} — {project.clips.length} clip(s), {project.assets.length} asset(s), {project.width}×{project.height} @ {project.fps} FPS, duration {projectDuration(project).toFixed(2)}s.</p>
-      {perf && <p className="text-[12px] text-nx-muted mt-3">Runtime: {JSON.stringify(perf)}</p>}
+      <div className="p-5 pt-4">
+        <h2 className="font-semibold mb-2 text-[13.5px]">Recent Projects</h2>
+        {recent.length === 0 && <p className="text-nx-muted text-[12.5px]">No saved projects yet. Save a project and it will appear here (persisted index in the app data folder).</p>}
+        <div className="flex flex-col gap-2">
+          {recent.map(r => (
+            <div key={r.id + r.filePath} className="rounded-xl border border-nx-border bg-nx-panel2 px-3.5 py-2.5 flex items-center justify-between">
+              <div className="min-w-0"><div className="text-[13px] font-medium truncate">{r.name}</div><div className="text-[11px] text-nx-muted truncate">{r.filePath} · {new Date(r.updatedAt).toLocaleString()}</div></div>
+              <span className="text-[11px] text-nx-muted shrink-0 ml-2">Reopen via Open in the top bar</span>
+            </div>
+          ))}
+        </div>
+        <h2 className="font-semibold mt-5 mb-1.5 text-[13.5px]">Current Project</h2>
+        <p className="text-[12.5px] text-nx-muted">{project.name} — {project.clips.length} clip(s), {project.assets.length} asset(s), {project.width}×{project.height} @ {project.fps} FPS, duration {projectDuration(project).toFixed(2)}s.</p>
+      </div>
     </div>
   );
 }
 
-function AssetsView() {
+/** Generic library sheet content for the left-rail floats: a filtered,
+ * real asset grid. Clicking adds the asset to the timeline and the panel
+ * STAYS OPEN (Boss's rule — adding media must not force-close the float). */
+function LibrarySheet({ kinds, emptyNote, children }: { kinds?: Asset['kind'][]; emptyNote: string; children?: React.ReactNode }) {
   const { project, addClipFromAsset } = useStore();
+  const assets = kinds ? project.assets.filter(a => kinds.includes(a.kind)) : project.assets;
   return (
-    <div className="flex-1 overflow-y-auto p-6">
-      <h1 className="text-xl font-bold">Asset Library</h1>
-      <p className="text-nx-muted text-[13px] mt-1">{project.assets.length} asset(s) in the current project. Click to add to the timeline.</p>
-      <div className="grid grid-cols-4 gap-3 mt-4 max-w-[900px]">
-        {project.assets.map(a => (
-          <button key={a.id} onClick={() => addClipFromAsset(a)} className="bg-nx-panel border border-nx-border rounded-xl p-3 text-left hover:border-nx-primary">
-            <div className="font-medium text-[13px] truncate">{a.name}</div>
-            <div className="text-[11.5px] text-nx-muted mt-1">{a.kind} · {a.duration ? `${a.duration.toFixed(1)}s` : '—'} · {a.width ? `${a.width}×${a.height}` : '—'} · {(a.sizeBytes / 1024).toFixed(0)} KB</div>
+    <div className="p-3 flex flex-col gap-2.5">
+      {children}
+      {assets.length === 0 && <p className="text-nx-muted text-[12.5px] leading-relaxed">{emptyNote}</p>}
+      <div className="grid grid-cols-2 gap-2">
+        {assets.map(a => (
+          <button key={a.id} onClick={() => addClipFromAsset(a)} className="nx-field rounded-[10px] overflow-hidden text-left hover:border-nx-primary transition-colors" title={`${a.name} — click to add to the timeline`}>
+            <div className="h-[62px] bg-[#232A5E] flex items-center justify-center overflow-hidden">
+              {thumbUrl(a) ? <img src={thumbUrl(a)!} alt={a.name} className="w-full h-full object-cover" />
+                : a.kind === 'audio' ? <FileAudio size={26} className="text-nx-cyan" />
+                : a.kind === 'video' ? <FileVideo size={26} className="text-nx-primary2" />
+                : a.kind === 'model' ? <Box size={26} className="text-nx-accent" /> : <FileImage size={26} className="text-nx-muted" />}
+            </div>
+            <div className="px-1.5 py-1 text-[10.5px] truncate">{a.name}</div>
+            <div className="px-1.5 pb-1 text-[9.5px] text-nx-muted">{a.kind} · {a.duration ? `${a.duration.toFixed(1)}s` : '—'}</div>
           </button>
         ))}
       </div>
-      {project.assets.length === 0 && <p className="text-nx-muted text-[13px] mt-4">Nothing imported yet — use Import in the Video Editor media library.</p>}
     </div>
   );
 }
 
-function ExportView() {
+function AssetsPanel() {
+  const { project } = useStore();
   return (
-    <div className="flex-1 overflow-y-auto p-6 flex justify-center">
-      <div className="w-[440px] bg-nx-panel border border-nx-border rounded-2xl p-5 h-fit"><h1 className="text-lg font-bold mb-3">Export Studio</h1><ExportPanel /></div>
+    <div>
+      <p className="px-3 pt-3 text-[12px] text-nx-muted">{project.assets.length} asset(s) in the current project. Click to add to the timeline — the panel stays open.</p>
+      <LibrarySheet emptyNote="Nothing imported yet — open the Media panel and use Import." />
     </div>
   );
 }
 
-function NvidiaView() {
-  return (
-    <div className="flex-1 overflow-y-auto p-6 flex justify-center">
-      <div className="w-[440px] bg-nx-panel border border-nx-border rounded-2xl p-5 h-fit"><h1 className="text-lg font-bold mb-3">NVIDIA AI Settings</h1><NvidiaPanel /></div>
-    </div>
-  );
-}
-
-function SettingsView() {
+function SettingsPanel() {
   const { project, setProjectSettings, setNotice } = useStore();
   return (
-    <div className="flex-1 overflow-y-auto p-6">
-      <h1 className="text-xl font-bold">Application Settings</h1>
-      <div className="bg-nx-panel border border-nx-border rounded-2xl p-5 mt-4 max-w-[520px] flex flex-col gap-3">
-        <label className="flex items-center justify-between text-[13px]">Project name
-          <input value={project.name} onChange={e => useStore.getState().renameProject(e.target.value)} className="bg-nx-panel2 border border-nx-border rounded-md px-2 py-1.5 w-[220px]" /></label>
-        <label className="flex items-center justify-between text-[13px]">FPS
-          <select value={project.fps} onChange={e => setProjectSettings({ fps: parseInt(e.target.value) })} className="bg-nx-panel2 border border-nx-border rounded-md px-2 py-1.5 w-[220px]">
-            {[24, 25, 30, 50, 60].map(f => <option key={f} value={f}>{f} FPS</option>)}
-          </select></label>
-        <label className="flex items-center justify-between text-[13px]">Export quality
-          <select value={project.settings.exportQuality} onChange={e => setProjectSettings({ settings: { ...project.settings, exportQuality: e.target.value } })} className="bg-nx-panel2 border border-nx-border rounded-md px-2 py-1.5 w-[220px]">
-            {['Low', 'Medium', 'High'].map(q => <option key={q}>{q}</option>)}
-          </select></label>
-        <label className="flex items-center gap-2 text-[13px]">
-          <input type="checkbox" checked={project.settings.autoOpenFolder} onChange={e => setProjectSettings({ settings: { ...project.settings, autoOpenFolder: e.target.checked } })} />
-          Auto-open output folder setting (used by export history)</label>
-        <button className="px-3 py-2 rounded-lg bg-red-900/50 border border-red-500/40 text-red-200 text-[12.5px] w-fit" onClick={async () => { await bridge().projectClearRecovery(); setNotice('Crash-recovery snapshot cleared.'); }}>Clear crash-recovery snapshot</button>
-        <p className="text-[11.5px] text-nx-muted leading-relaxed">Security: context isolation on, Node integration off in the renderer, sandboxed preload with a fixed validated IPC channel list. API keys are stored only as safeStorage-encrypted data in the app data folder.</p>
+    <div className="p-4 flex flex-col gap-3">
+      <label className="flex items-center justify-between text-[13px]">Project name
+        <input value={project.name} onChange={e => useStore.getState().renameProject(e.target.value)} className="bg-nx-panel2 border border-nx-border rounded-md px-2 py-1.5 w-[220px]" /></label>
+      <label className="flex items-center justify-between text-[13px]">FPS
+        <select value={project.fps} onChange={e => setProjectSettings({ fps: parseInt(e.target.value) })} className="bg-nx-panel2 border border-nx-border rounded-md px-2 py-1.5 w-[220px]">
+          {[24, 25, 30, 50, 60].map(f => <option key={f} value={f}>{f} FPS</option>)}
+        </select></label>
+      <div className="border-t border-nx-border pt-3">
+        <div className="font-semibold text-[13px] mb-2">Export defaults</div>
+        <ExportSettingsFields />
       </div>
+      <button className="px-3 py-2 rounded-lg bg-red-900/50 border border-red-500/40 text-red-200 text-[12.5px] w-fit" onClick={async () => { await bridge().projectClearRecovery(); setNotice('Crash-recovery snapshot cleared.'); }}>Clear crash-recovery snapshot</button>
+      <p className="text-[11.5px] text-nx-muted leading-relaxed">Security: context isolation on, Node integration off in the renderer, sandboxed preload with a fixed validated IPC channel list. API keys are stored only as safeStorage-encrypted data in the app data folder.</p>
     </div>
   );
 }
 
-function AiDirectorView() {
-  const { setView } = useStore();
-  return (
-    <div className="flex-1 flex">
-      <AiAutoEditPanel />
-      <div className="flex-1 p-6 overflow-y-auto">
-        <h1 className="text-xl font-bold">AI Director</h1>
-        <p className="text-nx-muted text-[13px] mt-2 leading-relaxed max-w-[560px]">The Director uses your configured NVIDIA cloud model to turn a story idea into a scene plan, then builds real, editable text clips on the timeline (one per scene, with its dialogue). It never invents media: add your own assets in the editor and arrange them under each scene. Full autonomous production (character/scene generation providers, lip-sync, auto music) is Phase 6–7 work and stays behind feature flags until a real provider is configured.</p>
-        <button className="mt-4 px-4 py-2.5 rounded-lg bg-nx-primary text-white text-[13px]" onClick={() => setView('editor')}>Open in Video Editor</button>
-      </div>
-    </div>
-  );
-}
-
-function AnimationView() {
+function AnimationPanel() {
   const { project, selectedClipId, setNotice } = useStore();
 
   // Per INTEGRATION.md §2: applying a preset / lip-sync / blink writes the
@@ -879,12 +1003,11 @@ function AnimationView() {
   };
 
   return (
-    <div className="flex-1 overflow-y-auto p-5">
-      <h1 className="text-xl font-bold">Animation Studio</h1>
-      <p className="text-nx-muted text-[13px] mt-1 max-w-[760px]">Real keyframe animation module (src/features/animation): 43 presets, live stick-figure preview, facial/blink tracks and Bangla + English lip-sync. Applying writes real, editable keyframes onto the selected clip — or creates a new clip on the Character track (INTEGRATION.md §2).</p>
+    <div className="p-4">
+      <p className="text-nx-muted text-[12.5px] leading-relaxed">Real keyframe animation module (src/features/animation): 43 presets, live stick-figure preview, facial/blink tracks and Bangla + English lip-sync. Applying writes real, editable keyframes onto the selected clip — or creates a new clip on the Character track (INTEGRATION.md §2).</p>
       <p className="text-[12px] text-nx-muted mt-2">Target: {project.clips.find(c => c.id === selectedClipId) ? `selected clip "${project.clips.find(c => c.id === selectedClipId)!.name}"` : 'no clip selected — a new Character-track clip will be created at the playhead.'}</p>
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 mt-4 items-start">
-        <div className="bg-nx-panel border border-nx-border rounded-2xl p-3">
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 mt-3 items-start">
+        <div className="rounded-2xl border border-nx-border bg-nx-panel2 p-3">
           <AnimationPresetLibrary onApply={(preset: AnimationPreset) => deliver(presetToClipKeyframes(preset, targetStart()), `Preset: ${preset.name}`, preset.duration)} />
         </div>
         <div className="flex flex-col gap-4">
@@ -900,8 +1023,231 @@ function defaultPropertiesLocal() {
   return { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, volume: 1, text: '', fontSize: 48, color: '#ffffff', fontFamily: 'Inter, sans-serif' };
 }
 
-/* ---------------- App shell ---------------- */
-const RAIL: { label: string; view: ViewKey; icon: React.ReactNode }[] = [
+/* ---------------- Docked side panel: Animation + Clip Properties --------
+ * Boss (2026-12-03): the Animation panel sits DOCKED at the side of the
+ * editor — presets, lip-sync, blink, character move/keyframe and background
+ * zoom/pan, all real and wired to preview + timeline. Clip Properties is
+ * docked here too (correction #2 — it does NOT float). */
+function PropSlider({ label, value, min, max, step, onChange, onCommit }: { label: string; value: number; min: number; max: number; step: number; onChange: (n: number) => void; onCommit?: () => void }) {
+  return (
+    <label className="flex items-center gap-2 text-[11.5px] text-nx-muted">
+      <span className="w-[62px] shrink-0">{label}</span>
+      <input type="range" min={min} max={max} step={step} value={value}
+        onChange={e => onChange(parseFloat(e.target.value))}
+        onPointerUp={onCommit} onBlur={onCommit}
+        className="flex-1 accent-[#7C3AED] min-w-0" />
+      <input type="number" min={min} max={max} step={step} value={Number(value.toFixed(2))}
+        onChange={e => { onChange(parseFloat(e.target.value) || 0); }}
+        onBlur={onCommit}
+        className="w-[58px] bg-nx-panel2 border border-nx-border rounded-md px-1.5 py-0.5 text-white text-[11.5px]" />
+    </label>
+  );
+}
+
+function DockedSidePanel() {
+  const s = useStore();
+  const { project, playhead, selectedClipId } = s;
+  const tab = s.sidePanelTab;
+  const setTab = s.setSidePanelTab;
+  const [targetId, setTargetId] = useState<string | null>(null);
+
+  const deliver = (keyframes: Clip['keyframes'], label: string, durationSec: number, clipFor?: Clip) => {
+    const state = useStore.getState();
+    const p = state.project;
+    const target = clipFor || p.clips.find(c => c.id === state.selectedClipId);
+    if (target) {
+      state.updateClip(target.id, { keyframes: [...target.keyframes, ...keyframes] });
+      state.setNotice(`${label}: ${keyframes.length} editable keyframes added to "${target.name}".`);
+      return target.start;
+    }
+    const track = p.tracks.find(t => t.kind === 'character')!;
+    const clip: Clip = {
+      id: Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
+      trackId: track.id, assetId: null, name: label, type: 'character',
+      start: state.playhead, duration: Math.max(1, durationSec), in: 0, out: Math.max(1, durationSec),
+      properties: defaultPropertiesLocal(), keyframes,
+    };
+    useStore.setState(st => ({ project: { ...st.project, clips: [...st.project.clips, clip] }, dirty: true, selectedClipId: clip.id }));
+    state.setNotice(`${label}: new Character-track clip created with ${keyframes.length} editable keyframes.`);
+    return clip.start;
+  };
+
+  const charClips = project.clips.filter(c => c.type === 'character');
+  const target = charClips.find(c => c.id === targetId)
+    || charClips.find(c => c.id === selectedClipId)
+    || charClips.find(c => playhead >= c.start && playhead < c.start + c.duration)
+    || charClips[0];
+  const bgClip = project.clips.find(c => c.id === selectedClipId && (c.type === 'image' || c.type === 'video'))
+    || clipsAtTime(project, playhead).find(c => c.type === 'image' || c.type === 'video');
+  const commitProps = () => useStore.getState().setProjectSettings({});
+  const tp = target ? sampleTransformProps(target, playhead) : null;
+  const transformKfs = target ? target.keyframes.filter(k => ['x', 'y', 'scale', 'rotation', 'opacity'].includes(k.property)) : [];
+
+  return (
+    <aside className="w-[302px] shrink-0 nx-panel m-1.5 ml-0 flex flex-col min-h-0 overflow-hidden">
+      <div className="flex shrink-0 border-b border-nx-border">
+        {([['animate', 'Animation'], ['properties', 'Properties']] as const).map(([k, label]) => (
+          <button key={k} onClick={() => setTab(k)}
+            className={`flex-1 py-2 text-[12.5px] font-semibold ${tab === k ? 'text-white' : 'text-nx-muted hover:text-white'}`}
+            style={tab === k ? { background: 'linear-gradient(135deg,#5B21B6,#3B0F8F)' } : undefined}>{label}</button>
+        ))}
+      </div>
+      <div className="flex-1 overflow-y-auto min-h-0">
+        {tab === 'properties' && <div className="p-3"><PropertiesPanel /></div>}
+        {tab === 'animate' && (
+          <div className="p-3 flex flex-col gap-3">
+            <label className="flex flex-col gap-1 text-[11.5px] text-nx-muted">Character clip
+              <select value={target?.id || ''} onChange={e => { setTargetId(e.target.value); s.select(e.target.value || null); }} className="nx-field px-2 py-1.5 text-[12px]">
+                {charClips.length === 0 && <option value="">No character clips yet</option>}
+                {charClips.map(c => <option key={c.id} value={c.id}>{c.name} ({c.start.toFixed(1)}s–{(c.start + c.duration).toFixed(1)}s)</option>)}
+              </select>
+            </label>
+            {!target && <p className="text-[11.5px] text-nx-muted leading-relaxed">Add a character in the Media Library (click a character image) and it will appear on the Character track — then animate it here. You can also drag characters directly in the preview.</p>}
+            {target && tp && (
+              <>
+                <div className="flex flex-col gap-1.5">
+                  <div className="font-semibold text-[12px]">Character transform <span className="text-nx-muted font-normal">(live in preview — or drag the character)</span></div>
+                  <PropSlider label="Pos X" value={tp.x} min={-600} max={600} step={1} onChange={n => s.setClipProps(target.id, { x: n }, false)} onCommit={commitProps} />
+                  <PropSlider label="Pos Y" value={tp.y} min={-400} max={400} step={1} onChange={n => s.setClipProps(target.id, { y: n }, false)} onCommit={commitProps} />
+                  <PropSlider label="Scale" value={tp.scale} min={0.1} max={4} step={0.05} onChange={n => s.setClipProps(target.id, { scale: n }, false)} onCommit={commitProps} />
+                  <PropSlider label="Rotation" value={tp.rotation} min={-180} max={180} step={1} onChange={n => s.setClipProps(target.id, { rotation: n }, false)} onCommit={commitProps} />
+                  <PropSlider label="Opacity" value={tp.opacity} min={0} max={1} step={0.01} onChange={n => s.setClipProps(target.id, { opacity: n }, false)} onCommit={commitProps} />
+                  <label className="flex items-center gap-2 text-[11.5px] text-nx-muted cursor-pointer">
+                    <input type="checkbox" checked={!!target.properties.flipX} onChange={e => s.setClipProps(target.id, { flipX: e.target.checked })} className="accent-[#7C3AED] w-[14px] h-[14px]" />
+                    Flip horizontal
+                  </label>
+                </div>
+                <div className="border-t border-nx-border pt-2.5 flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[12px]">Keyframes @ {playhead.toFixed(2)}s</span>
+                    <label className="flex items-center gap-1.5 text-[11.5px] cursor-pointer" title="When ON, dragging the character in the preview writes x/y keyframes at the playhead">
+                      <span className={`w-2 h-2 rounded-full ${s.keyframeRecord ? 'bg-red-500 shadow-[0_0_6px_rgba(239,68,68,.9)]' : 'bg-nx-muted'}`} />
+                      <input type="checkbox" checked={s.keyframeRecord} onChange={e => s.setKeyframeRecord(e.target.checked)} className="accent-red-500 w-[14px] h-[14px]" />
+                      Record
+                    </label>
+                  </div>
+                  <button onClick={() => { s.addTransformKeyframes(target.id, { x: tp.x, y: tp.y, scale: tp.scale, rotation: tp.rotation, opacity: tp.opacity }, playhead); s.setNotice(`Transform keyframes set on "${target.name}" at ${playhead.toFixed(2)}s.`); }}
+                    className="nx-btn-primary py-1.5 rounded-lg text-white text-[12px] font-semibold">
+                    ◆ Set keyframe (all transform props)
+                  </button>
+                  {transformKfs.length === 0 && <p className="text-[11px] text-nx-muted">No transform keyframes yet on this clip. Move the playhead, adjust the transform, then set a keyframe — the preview interpolates between them.</p>}
+                  <div className="flex flex-col gap-1 max-h-[120px] overflow-y-auto">
+                    {transformKfs.map(k => (
+                      <div key={k.id} className="flex items-center gap-1.5 text-[11px] rounded bg-nx-panel2 border border-nx-border px-2 py-1">
+                        <span className="text-nx-cyan font-mono">{k.time.toFixed(2)}s</span>
+                        <span className="flex-1 truncate">{k.property} = {Number(k.value.toFixed(2))}</span>
+                        <button onClick={() => s.setPlayhead(k.time)} className="underline text-nx-muted" title="Move playhead here">go</button>
+                        <button onClick={() => s.deleteKeyframe(target.id, k.id)} className="text-red-300" title="Delete keyframe"><X size={11} /></button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+            {bgClip && (
+              <div className="border-t border-nx-border pt-2.5 flex flex-col gap-1.5">
+                <div className="font-semibold text-[12px]">Background <span className="text-nx-muted font-normal">({bgClip.name})</span></div>
+                {(() => { const bp = sampleTransformProps(bgClip, playhead); return (<>
+                  <PropSlider label="Zoom" value={bp.scale} min={0.5} max={4} step={0.05} onChange={n => s.setClipProps(bgClip.id, { scale: n }, false)} onCommit={commitProps} />
+                  <PropSlider label="Pan X" value={bp.x} min={-800} max={800} step={1} onChange={n => s.setClipProps(bgClip.id, { x: n }, false)} onCommit={commitProps} />
+                  <PropSlider label="Pan Y" value={bp.y} min={-500} max={500} step={1} onChange={n => s.setClipProps(bgClip.id, { y: n }, false)} onCommit={commitProps} />
+                </>); })()}
+                <p className="text-[10.5px] text-nx-muted">Brightness/blur are not part of the clip property system yet, so they are not offered here.</p>
+              </div>
+            )}
+            <div className="border-t border-nx-border pt-2.5">
+              <div className="font-semibold text-[12px] mb-1.5">Animation presets <span className="text-nx-muted font-normal">(43 — apply to {target ? `"${target.name}"` : 'a new Character clip'})</span></div>
+              <AnimationPresetLibrary onApply={(preset: AnimationPreset) => deliver(presetToClipKeyframes(preset, target ? target.start : playhead), `Preset: ${preset.name}`, preset.duration, target || undefined)} />
+            </div>
+            <div className="border-t border-nx-border pt-2.5 flex flex-col gap-3">
+              <LipSyncPanel onGenerate={(tracks, result) => deliver(tracksToClipKeyframes(tracks, target ? target.start : playhead, 'lipsync'), 'Lip-sync', result.duration, target || undefined)} />
+              <BlinkPanel onGenerate={tracks => deliver(tracksToClipKeyframes(tracks, target ? target.start : playhead, 'blink'), 'Blink track', 10, target || undefined)} />
+            </div>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}
+
+/* ---------------- Floating panel registry ----------------
+ * FINAL float scope (Boss, 2026-12-03, correction #2): ONLY NVIDIA AI and
+ * Export float. Everything else is docked in the main layout. */
+const PANELS: Record<PanelId, { title: string; icon: React.ReactNode; variant: PanelVariant; render: () => React.ReactNode }> = {
+  nvidia: { title: 'NVIDIA AI', icon: <Cpu size={16} />, variant: 'center', render: () => <div className="p-4"><NvidiaPanel /></div> },
+  export: { title: 'Export Studio', icon: <Rocket size={16} />, variant: 'center', render: () => <ExportDialog /> },
+};
+
+function PanelHost() {
+  const { openPanel, setOpenPanel } = useStore();
+  if (!openPanel) return null;
+  const def = PANELS[openPanel];
+  return (
+    <FloatingPanel title={def.title} icon={def.icon} variant={def.variant} onClose={() => setOpenPanel(null)}>
+      {def.render()}
+    </FloatingPanel>
+  );
+}
+
+/* ---------------- Views (docked pages) ---------------- */
+function HomeView() {
+  return (
+    <div className="flex-1 overflow-y-auto">
+      <div className="max-w-[860px] mx-auto my-6 nx-panel overflow-hidden"><HomePanel /></div>
+    </div>
+  );
+}
+
+function AssetsView() {
+  return (
+    <div className="flex-1 overflow-y-auto p-6">
+      <h1 className="text-xl font-bold">Asset Library</h1>
+      <div className="max-w-[860px]"><AssetsPanel /></div>
+    </div>
+  );
+}
+
+function SettingsView() {
+  return (
+    <div className="flex-1 overflow-y-auto p-6">
+      <h1 className="text-xl font-bold">Application Settings</h1>
+      <div className="nx-panel mt-4 max-w-[560px]"><SettingsPanel /></div>
+    </div>
+  );
+}
+
+function AiDirectorView() {
+  const { setView } = useStore();
+  return (
+    <div className="flex-1 flex min-h-0">
+      <AiAutoEditPanel />
+      <div className="flex-1 p-6 overflow-y-auto">
+        <h1 className="text-xl font-bold">AI Director</h1>
+        <p className="text-nx-muted text-[13px] mt-2 leading-relaxed max-w-[560px]">The Director uses your configured NVIDIA cloud model to turn a story idea into a scene plan, then builds real, editable text clips on the timeline (one per scene, with its dialogue). It never invents media: add your own assets in the editor and arrange them under each scene. Full autonomous production (character/scene generation providers, lip-sync, auto music) is Phase 6–7 work and stays behind feature flags until a real provider is configured.</p>
+        <button className="mt-4 px-4 py-2.5 rounded-lg bg-nx-primary text-white text-[13px]" onClick={() => setView('editor')}>Open in Video Editor</button>
+      </div>
+    </div>
+  );
+}
+
+function AnimationView() {
+  return (
+    <div className="flex-1 overflow-y-auto">
+      <div className="p-5 pb-0">
+        <h1 className="text-xl font-bold">Animation Studio</h1>
+        <p className="text-nx-muted text-[12.5px] mt-1">The same animation module that lives in the editor's docked Animation panel — here with full room. Applying writes editable keyframes onto the selected clip or a new Character-track clip.</p>
+      </div>
+      <AnimationPanel />
+    </div>
+  );
+}
+
+/* ---------------- App shell ----------------
+ * FINAL layout (Boss, 2026-12-03, corrections #1+#2): the editor is DOCKED —
+ * left rail, Media Library, AI Auto Edit, Preview, Timeline, and the right
+ * docked side panel (Animation + Clip Properties tabs) all live in the main
+ * layout. ONLY NVIDIA AI and Export float (PanelHost). */
+const RAIL: { label: string; view: string; icon: React.ReactNode }[] = [
   { label: 'Media', view: 'editor', icon: <Film size={17} /> },
   { label: 'Characters', view: 'characters', icon: <User size={17} /> },
   { label: 'Backgrounds', view: 'assets', icon: <BackgroundsIcon size={17} /> },
@@ -911,6 +1257,30 @@ const RAIL: { label: string; view: ViewKey; icon: React.ReactNode }[] = [
   { label: 'Stickers', view: 'templates', icon: <StickersIcon size={17} /> },
   { label: 'Templates', view: 'templates', icon: <LayoutTemplate size={17} /> },
 ];
+
+/** Splash / loading screen (Boss-approved, 2026-12-03): NX logo over the
+ * sampled indigo gradient, fades out once the app has mounted. */
+function Splash() {
+  const [gone, setGone] = useState(false);
+  const [hide, setHide] = useState(false);
+  useEffect(() => {
+    const t1 = setTimeout(() => setGone(true), 950);
+    const t2 = setTimeout(() => setHide(true), 1450);
+    return () => { clearTimeout(t1); clearTimeout(t2); };
+  }, []);
+  if (hide) return null;
+  return (
+    <div className={`fixed inset-0 z-[100] flex flex-col items-center justify-center gap-3 transition-opacity duration-500 ${gone ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
+      style={{ background: 'radial-gradient(ellipse at 50% 35%, #2A1065 0%, #141A45 55%, #0A0D29 100%)' }} aria-hidden>
+      <div className="nx-splash-pulse"><LogoPlay size={84} /></div>
+      <div className="text-[22px] font-extrabold tracking-wide">NX Cartoon Studio</div>
+      <div className="text-[12px] text-nx-muted">Create. Animate. Edit. Produce.</div>
+      <div className="w-[180px] h-[3px] rounded-full bg-white/10 overflow-hidden mt-2">
+        <div className="h-full w-1/2 rounded-full nx-splash-bar" style={{ background: 'linear-gradient(90deg,#8B2FF7,#2563EB)' }} />
+      </div>
+    </div>
+  );
+}
 
 export default function App() {
   const { view, setView, notice, setNotice, loadProject } = useStore();
@@ -922,6 +1292,7 @@ export default function App() {
 
   return (
     <div className="h-full flex flex-col bg-nx-bg text-nx-text">
+      <Splash />
       <TopBar />
       {recovery && (
         <div className="flex items-center gap-3 px-4 py-2 bg-yellow-500/15 border-b border-yellow-500/40 text-[12.5px]">
@@ -934,7 +1305,9 @@ export default function App() {
       <div className="flex-1 flex min-h-0">
         <div className="w-[64px] shrink-0 flex flex-col items-center py-2 gap-1 m-1.5 mr-0 nx-panel">
           {RAIL.map(r => (
-            <button key={r.label} onClick={() => setView(r.view)} className={`w-[54px] py-2 rounded-[10px] flex flex-col items-center gap-0.5 text-[9.5px] ${view === r.view && r.label === 'Media' ? 'text-white shadow-[0_4px_14px_rgba(37,99,235,.45)]' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`} style={view === r.view && r.label === 'Media' ? { background: 'linear-gradient(180deg,#2563EB,#1D4ED8)' } : undefined}>
+            <button key={r.label} onClick={() => setView(r.view as never)} title={r.label}
+              className={`nx-stack-btn w-[54px] py-2 rounded-[10px] flex flex-col items-center gap-0.5 text-[9.5px] ${view === r.view && r.label === 'Media' ? 'text-white shadow-[0_4px_14px_rgba(37,99,235,.45)]' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`}
+              style={view === r.view && r.label === 'Media' ? { background: 'linear-gradient(180deg,#2563EB,#1D4ED8)' } : undefined}>
               {r.icon}{r.label}
             </button>
           ))}
@@ -949,7 +1322,7 @@ export default function App() {
               </div>
               <Timeline />
             </div>
-            <RightPanel />
+            <DockedSidePanel />
           </div>
         )}
         {view === 'home' && <HomeView />}
@@ -960,8 +1333,6 @@ export default function App() {
         {view === 'audio' && <PhasePlaceholder title="Audio Studio" flagKey="audioStudioAdvanced" />}
         {view === 'assets' && <AssetsView />}
         {view === 'templates' && <PhasePlaceholder title="Templates" flagKey="templatesMarketplace" />}
-        {view === 'export' && <ExportView />}
-        {view === 'nvidia' && <NvidiaView />}
         {view === 'settings' && <SettingsView />}
       </div>
       <footer className="h-[26px] shrink-0 flex items-center px-3 gap-4 text-[11px] text-nx-muted border-t border-[#232A5E]" style={{ background: '#101233' }}>
@@ -970,6 +1341,7 @@ export default function App() {
         <span className="ml-auto">{bridge().isElectron ? 'Desktop app' : 'Browser preview — export & secure key storage require the desktop app'}</span>
         <span className="flex items-center gap-1"><InfoIcon size={14} />Ready</span>
       </footer>
+      <PanelHost />
       {notice && (
         <div className="fixed bottom-10 left-1/2 -translate-x-1/2 z-50 bg-nx-panel3 border border-nx-border rounded-xl px-4 py-2.5 text-[12.5px] shadow-2xl max-w-[640px] flex items-center gap-2">
           <span className="flex-1">{notice}</span>

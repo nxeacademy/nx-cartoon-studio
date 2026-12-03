@@ -67,6 +67,34 @@ Boss rejected the first UI (flat, muted, empty, wrong gradients). This pass:
       across all 5 tracks (~30 s), playhead at 00:14
 - [x] QA: side-by-side screenshot comparison vs reference in the goal QA folder
 
+## UI structure — FINAL scope (Boss, 2026-12-03, correction #2) ✅
+
+Boss corrected the float scope twice; this is the FINAL, authoritative version:
+
+- **Floating panels: NVIDIA AI + Export only.** Both open as centered floats
+  over a blurred backdrop (FloatingPanel system: focus trap, Esc/backdrop/X
+  close, fade+scale animation, reduced-motion safe).
+- **Everything else is DOCKED in the main layout, no exceptions:**
+  - Media Library — docked left (Import, search, All/Video/Image/Audio tabs,
+    thumbnails; always visible in the editor).
+  - Clip Properties — docked in the right-side panel (Animation / Properties
+    tabs); selecting a clip edits there; double-clicking a clip switches to
+    the Properties tab.
+  - Animation side panel — docked on the right: character clip selector,
+    transform sliders (X/Y/scale/rotation/opacity/flip), drag-in-preview
+    character movement, keyframe record + set/list/delete transform keyframes
+    (interpolated in the preview via `sampleTransformProps`), background
+    zoom/pan, the 43-preset library, lip-sync and auto-blink.
+  - Sidebars, Timeline, Preview, AI Auto Edit — docked as in the reference.
+  - Studio modules (Home/Welcome, AI Director, Animation Studio, Asset
+    Library, Settings) are docked views switched from the top nav.
+- **UI decisions rule:** Boss reviewed the extra-polish proposal categories on
+  voice (2026-12-03) and approved ALL of them ("তুমি করো") — panel glass
+  depth/top highlight, micro-animations, timeline polish, premium Welcome
+  screen, splash screen, custom scrollbars/tooltips are implemented. Future
+  NEW UI-improvement categories beyond these still require Boss's
+  confirmation first.
+
 ## Master Prompt feature status (honest, 2026-12-03)
 Done: app shell + all 12 module nav items, project engine (.nxcs, autosave,
 recovery, recent index), media import/probe/thumbnails, multitrack timeline

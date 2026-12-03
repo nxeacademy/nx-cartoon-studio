@@ -2,6 +2,36 @@ import { Clip, Project, uid } from './types';
 
 /** Pure timeline engine — no Electron/DOM dependencies, fully unit-tested. */
 
+export const TRANSFORM_PROPS = ['x', 'y', 'scale', 'rotation', 'opacity'] as const;
+export type TransformProp = (typeof TRANSFORM_PROPS)[number];
+
+/**
+ * Effective transform properties of a clip at an absolute timeline time:
+ * the clip's base properties overridden by linearly interpolated transform
+ * keyframes (properties 'x' | 'y' | 'scale' | 'rotation' | 'opacity',
+ * keyframe.time is absolute timeline time). This is what makes transform
+ * keyframes REAL in the preview — the Animation panel writes them, the
+ * preview samples them.
+ */
+export function sampleTransformProps(clip: Clip, atTime: number): Clip['properties'] {
+  const out = { ...clip.properties };
+  for (const prop of TRANSFORM_PROPS) {
+    const kfs = clip.keyframes.filter(k => k.property === prop).sort((a, b) => a.time - b.time);
+    if (kfs.length === 0) continue;
+    if (atTime <= kfs[0].time) { out[prop] = kfs[0].value; continue; }
+    if (atTime >= kfs[kfs.length - 1].time) { out[prop] = kfs[kfs.length - 1].value; continue; }
+    for (let i = 0; i < kfs.length - 1; i++) {
+      const a = kfs[i]; const b = kfs[i + 1];
+      if (atTime >= a.time && atTime <= b.time) {
+        const f = b.time === a.time ? 0 : (atTime - a.time) / (b.time - a.time);
+        out[prop] = a.value + (b.value - a.value) * f;
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 export function projectDuration(p: Project): number {
   return p.clips.reduce((max, c) => Math.max(max, c.start + c.duration), 0);
 }

@@ -326,8 +326,10 @@ app.whenReady().then(() => {
   });
 
   // ----- export IPC -----
-  ipcMain.handle('export:pick-output', async (_e, name: string) => {
-    const r = await dialog.showSaveDialog({ defaultPath: `${name || 'export'}.mp4`, filters: [{ name: 'MP4 Video', extensions: ['mp4'] }] });
+  ipcMain.handle('export:pick-output', async (_e, name: string, format?: string) => {
+    const fmt = (format || 'MP4').toUpperCase();
+    const ext = fmt === 'MOV' ? 'mov' : fmt === 'WEBM' ? 'webm' : fmt === 'GIF' ? 'gif' : 'mp4';
+    const r = await dialog.showSaveDialog({ defaultPath: `${name || 'export'}.${ext}`, filters: [{ name: `${fmt} file`, extensions: [ext] }] });
     return r.canceled ? { ok: false } : { ok: true, path: r.filePath };
   });
   ipcMain.handle('export:start', async (e, project: Project, opts: ExportOptions) => {

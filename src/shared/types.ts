@@ -5,6 +5,7 @@ export type AssetKind = 'video' | 'image' | 'audio' | 'model' | 'unknown';
 export interface ClipProperties {
   x: number; y: number; scale: number; rotation: number; opacity: number;
   volume: number; text: string; fontSize: number; color: string; fontFamily: string;
+  flipX?: boolean;
 }
 
 export interface Keyframe { id: string; time: number; property: string; value: number; easing: string; }
@@ -33,6 +34,7 @@ export interface CharacterProfile {
 export interface ProjectSettings {
   aspectRatio: string; resolutionLabel: string; exportFormat: string;
   exportQuality: string; autoOpenFolder: boolean;
+  exportAudioBitrate?: string;
 }
 
 export interface Project {
@@ -53,6 +55,7 @@ export interface AiSettings {
 
 export interface ExportOptions {
   format: string; width: number; height: number; fps: number; quality: string; outputPath: string;
+  audioBitrate?: string;
 }
 
 export interface ExportProgress { percent: number; stage: string; timeSec: number; }

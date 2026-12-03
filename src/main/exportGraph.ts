@@ -50,8 +50,10 @@ export function buildExportArgs(
   });
   filters.push(`${vLabel.startsWith('[') ? vLabel : `[${vLabel}]`}null[vout]`);
 
+  const fmt = (opts.format || 'MP4').toUpperCase();
+  const isGif = fmt === 'GIF';
   let aLabel: string | null = null;
-  const firstAudio = audioClips[0];
+  const firstAudio = isGif ? undefined : audioClips[0];
   if (firstAudio) {
     const asset = firstAudio.assetId ? byId.get(firstAudio.assetId) : undefined;
     if (asset && fileExists(asset.sourcePath)) {
@@ -61,7 +63,7 @@ export function buildExportArgs(
       aLabel = '[aout]';
     }
   }
-  if (!aLabel) {
+  if (!aLabel && !isGif) {
     const idx = args.filter(a => a === '-i').length;
     args.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
     filters.push(`[${idx}:a]atrim=0:${totalDur}[aout]`);
@@ -69,8 +71,24 @@ export function buildExportArgs(
   }
 
   const crf = opts.quality === 'High' ? '18' : opts.quality === 'Medium' ? '23' : '28';
-  args.push('-filter_complex', filters.join(';'), '-map', '[vout]', '-map', aLabel,
-    '-c:v', 'libx264', '-crf', crf, '-preset', 'medium', '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac', '-b:a', '160k', '-r', String(opts.fps), '-shortest', opts.outputPath);
+  const aBitrate = opts.audioBitrate || '160k';
+  args.push('-filter_complex', filters.join(';'), '-map', '[vout]');
+  if (isGif) {
+    // GIF: video only, no audio stream.
+    args.push('-c:v', 'gif', '-r', String(opts.fps), opts.outputPath);
+  } else if (fmt === 'WEBM') {
+    const vp9Crf = opts.quality === 'High' ? '30' : opts.quality === 'Medium' ? '36' : '42';
+    args.push('-map', aLabel!,
+      '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', vp9Crf, '-deadline', 'good', '-cpu-used', '2', '-pix_fmt', 'yuv420p',
+      '-c:a', 'libopus', '-b:a', aBitrate, '-r', String(opts.fps), '-shortest', opts.outputPath);
+  } else if (fmt === 'MOV') {
+    args.push('-map', aLabel!,
+      '-c:v', 'libx264', '-crf', crf, '-preset', 'medium', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', aBitrate, '-r', String(opts.fps), '-movflags', '+faststart', '-shortest', opts.outputPath);
+  } else {
+    args.push('-map', aLabel!,
+      '-c:v', 'libx264', '-crf', crf, '-preset', 'medium', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', aBitrate, '-r', String(opts.fps), '-shortest', opts.outputPath);
+  }
   return { args, cleanup };
 }

@@ -19,7 +19,7 @@ const api = {
   aiGeneratePlan: (idea: string, style: string) => ipcRenderer.invoke('ai:generate-plan', idea, style),
   exportStart: (project: unknown, opts: unknown) => ipcRenderer.invoke('export:start', project, opts),
   exportCancel: () => ipcRenderer.invoke('export:cancel'),
-  exportPickOutput: (name: string) => ipcRenderer.invoke('export:pick-output', name),
+  exportPickOutput: (name: string, format?: string) => ipcRenderer.invoke('export:pick-output', name, format),
   shellOpenFolder: (p: string) => ipcRenderer.invoke('shell:open-folder', p),
   perfStats: () => ipcRenderer.invoke('perf:stats'),
   onExportProgress: (cb: (p: unknown) => void) => {

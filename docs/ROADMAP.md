@@ -29,9 +29,10 @@
 Character editor, turnaround views, expressions, identity profiles, layer separation.
 
 ## Phase 5 — Animation Engine ✅ (delivered as src/features/animation, integrated)
-Keyframe engine, motion presets (idle/walk/run/jump/sit/stand/gestures/expressions),
-facial system with automatic blinking, Bangla+English lip-sync — 138 module tests pass.
-Wired into the Animation Studio view and the timeline Character track (editable keyframes).
+Keyframe engine, 43 motion presets (body/locomotion/gestures/head/expressions/facial),
+facial system with automatic blinking, Bangla+English lip-sync — integrated per
+src/features/animation/INTEGRATION.md using presetToClipKeyframes/tracksToClipKeyframes;
+its 138 tests are folded into the root `npm test` (154 total, all passing).
 
 ## Phase 6 — NVIDIA AI (full) 🔶 partial
 Done: key management, model/base-URL config, connection test, scene-plan generation.

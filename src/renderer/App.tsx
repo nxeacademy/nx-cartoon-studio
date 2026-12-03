@@ -9,7 +9,7 @@ import {
 } from './icons';
 import { useStore, type ViewKey } from './store';
 import { bridge } from './bridge';
-import { AnimationPresetLibrary, LipSyncPanel, BlinkPanel } from '../features/animation';
+import { AnimationPresetLibrary, LipSyncPanel, BlinkPanel, presetToClipKeyframes, tracksToClipKeyframes } from '../features/animation';
 import type { AnimationPreset, PropertyTrack } from '../features/animation';
 import type { AiSettings, Asset, Clip } from '@shared/types';
 import { FEATURE_FLAGS } from '@shared/types';
@@ -760,42 +760,47 @@ function AiDirectorView() {
 function AnimationView() {
   const { project, selectedClipId, setNotice } = useStore();
 
-  const applyTracks = (tracks: PropertyTrack[], label: string, durationSec: number) => {
+  // Per INTEGRATION.md §2: applying a preset / lip-sync / blink writes the
+  // module's converted keyframes onto the selected clip; with no clip selected
+  // a new Character-track clip is created at the playhead to receive them.
+  const deliver = (keyframes: Clip['keyframes'], label: string, durationSec: number) => {
     const state = useStore.getState();
     const p = state.project;
-    const converted = tracks.flatMap(t => t.keyframes.map(k => ({
-      id: Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
-      time: k.time, property: `${t.bone}.${t.property}`, value: k.value, easing: k.easing || 'linear',
-    })));
     const selected = p.clips.find(c => c.id === state.selectedClipId);
     if (selected) {
-      state.updateClip(selected.id, { keyframes: [...selected.keyframes, ...converted] });
-      setNotice(`${label}: ${converted.length} editable keyframes added to "${selected.name}". Scrub it in the Video Editor timeline.`);
-      return;
+      state.updateClip(selected.id, { keyframes: [...selected.keyframes, ...keyframes] });
+      setNotice(`${label}: ${keyframes.length} editable keyframes added to "${selected.name}".`);
+      return selected.start;
     }
     const track = p.tracks.find(t => t.kind === 'character')!;
     const clip: Clip = {
       id: Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
       trackId: track.id, assetId: null, name: label, type: 'character',
       start: state.playhead, duration: Math.max(1, durationSec), in: 0, out: Math.max(1, durationSec),
-      properties: defaultPropertiesLocal(), keyframes: converted,
+      properties: defaultPropertiesLocal(), keyframes,
     };
     useStore.setState(s => ({ project: { ...s.project, clips: [...s.project.clips, clip] }, dirty: true, selectedClipId: clip.id }));
-    setNotice(`${label}: new Character-track clip created with ${converted.length} editable keyframes. Open the Video Editor to see it on the timeline.`);
+    setNotice(`${label}: new Character-track clip created with ${keyframes.length} editable keyframes. See it in the Video Editor timeline.`);
+    return clip.start;
+  };
+  const targetStart = () => {
+    const state = useStore.getState();
+    const selected = state.project.clips.find(c => c.id === state.selectedClipId);
+    return selected ? selected.start : state.playhead;
   };
 
   return (
     <div className="flex-1 overflow-y-auto p-5">
       <h1 className="text-xl font-bold">Animation Studio</h1>
-      <p className="text-nx-muted text-[13px] mt-1 max-w-[760px]">Real keyframe animation module (src/features/animation): preset library with live stick-figure preview, facial/blink tracks and Bangla + English lip-sync. Applying a preset or generating lip-sync writes real, editable keyframes onto the selected clip — or creates a new clip on the Character track.</p>
+      <p className="text-nx-muted text-[13px] mt-1 max-w-[760px]">Real keyframe animation module (src/features/animation): 43 presets, live stick-figure preview, facial/blink tracks and Bangla + English lip-sync. Applying writes real, editable keyframes onto the selected clip — or creates a new clip on the Character track (INTEGRATION.md §2).</p>
       <p className="text-[12px] text-nx-muted mt-2">Target: {project.clips.find(c => c.id === selectedClipId) ? `selected clip "${project.clips.find(c => c.id === selectedClipId)!.name}"` : 'no clip selected — a new Character-track clip will be created at the playhead.'}</p>
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 mt-4 items-start">
         <div className="bg-nx-panel border border-nx-border rounded-2xl p-3">
-          <AnimationPresetLibrary onApply={(preset: AnimationPreset) => applyTracks(preset.tracks, `Preset: ${preset.name}`, preset.duration)} />
+          <AnimationPresetLibrary onApply={(preset: AnimationPreset) => deliver(presetToClipKeyframes(preset, targetStart()), `Preset: ${preset.name}`, preset.duration)} />
         </div>
         <div className="flex flex-col gap-4">
-          <LipSyncPanel onGenerate={(tracks, result) => applyTracks(tracks, 'Lip-sync', result.duration)} />
-          <BlinkPanel onGenerate={tracks => applyTracks(tracks, 'Blink track', 10)} />
+          <LipSyncPanel onGenerate={(tracks, result) => deliver(tracksToClipKeyframes(tracks, targetStart(), 'lipsync'), 'Lip-sync', result.duration)} />
+          <BlinkPanel onGenerate={tracks => deliver(tracksToClipKeyframes(tracks, targetStart(), 'blink'), 'Blink track', 10)} />
         </div>
       </div>
     </div>

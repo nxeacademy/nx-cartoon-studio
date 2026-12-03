@@ -7,6 +7,7 @@ import JSZip from 'jszip';
 import { ffmpegBin, ffprobeBin } from './ffmpegPath';
 import { buildExportArgs } from './exportGraph';
 import type { Project, Asset, AiSettings, ExportOptions } from '../shared/types';
+import { pathToFileUrl } from '../shared/fileUrl';
 
 // ---------- paths / storage ----------
 const userData = () => app.getPath('userData');
@@ -278,7 +279,7 @@ app.whenReady().then(() => {
     return { ok: true, assets };
   });
   ipcMain.handle('media:probe', async (_e, p: string) => { try { return { ok: true, probe: probeSummary(await probe(p) as Record<string, any>) }; } catch (e) { return { ok: false, message: (e as Error).message }; } });
-  ipcMain.handle('media:file-url', (_e, p: string) => `file://${p.replace(/\\/g, '/')}`);
+  ipcMain.handle('media:file-url', (_e, p: string) => pathToFileUrl(p));
 
   // ----- AI IPC -----
   ipcMain.handle('ai:get-settings', () => loadAiSettings());

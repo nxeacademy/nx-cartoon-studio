@@ -5,6 +5,7 @@ import { bridge } from './bridge';
 import type { Asset, CharacterProfile, CharacterViewSlot } from '@shared/types';
 import { CHARACTER_VIEW_SLOTS, uid } from '@shared/types';
 import { characterPrimaryAssetId, normalizeCharacter, searchCharacters } from '@shared/characters';
+import { pathToFileUrl } from '@shared/fileUrl';
 import { applyChromaKey, hexToRgb, rgbToHex, sampleColor } from '@shared/chromaKey';
 import { ALL_PRESETS, NEUTRAL_POSE, StickFigurePreview, getPresetById, mergePresets, samplePose } from '../features/animation';
 import type { AnimationPreset } from '../features/animation';
@@ -19,15 +20,13 @@ import type { AnimationPreset } from '../features/animation';
  * "Add to Timeline" which creates a Character-track clip carrying
  * Clip.characterId so the Animation panel animates this exact profile. */
 
+/* Same shared URL helper as the editor (shared/fileUrl) — spaced, '#', '%'
+ * and Bangla file names must produce valid URLs here too. */
 function assetUrl(asset: Asset): string {
-  if (asset.sourcePath.startsWith('blob:') || asset.sourcePath.startsWith('data:') || asset.sourcePath.startsWith('http') || asset.sourcePath.startsWith('sample-assets/') || asset.sourcePath.startsWith('./')) return asset.sourcePath;
-  return `file://${asset.sourcePath.replace(/\\\\/g, '/')}`;
+  return pathToFileUrl(asset.sourcePath);
 }
 function thumbUrl(asset: Asset): string | null {
-  const t = asset.thumbnail;
-  if (!t) return null;
-  if (t.startsWith('blob:') || t.startsWith('data:') || t.startsWith('http') || t.startsWith('sample-assets/') || t.startsWith('./')) return t;
-  return `file://${t.replace(/\\\\/g, '/')}`;
+  return asset.thumbnail ? pathToFileUrl(asset.thumbnail) : null;
 }
 
 const SLOT_LABELS: Record<CharacterViewSlot, string> = {

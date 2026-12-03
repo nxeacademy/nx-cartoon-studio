@@ -16,6 +16,7 @@ import type { AnimationPreset, PropertyTrack } from '../features/animation';
 import type { AiSettings, Asset, Clip, Project } from '@shared/types';
 import { FEATURE_FLAGS } from '@shared/types';
 import { clipsAtTime, formatTimecode, projectDuration, sampleTransformProps } from '@shared/timeline';
+import { cssImageUrl, pathToFileUrl } from '@shared/fileUrl';
 
 /** Top nav (Boss's FINAL float scope, 2026-12-03 correction #2): studio
  * modules are docked views; ONLY NVIDIA AI and Export open as floats. */
@@ -31,15 +32,14 @@ const NAV: { view?: string; panel?: PanelId; label: string; icon: React.ReactNod
   { panel: 'export', label: 'Export', icon: <Rocket size={15} /> },
 ];
 
+/* All media URLs go through shared/fileUrl: raw paths with spaces, '#', '%'
+ * or Bangla characters used to produce invalid file:// URLs (and one
+ * unquoted CSS url() in the timeline) — clips rendered as dark labels. */
 function assetUrl(asset: Asset): string {
-  if (asset.sourcePath.startsWith('blob:') || asset.sourcePath.startsWith('data:') || asset.sourcePath.startsWith('http') || asset.sourcePath.startsWith('sample-assets/') || asset.sourcePath.startsWith('./')) return asset.sourcePath;
-  return `file://${asset.sourcePath.replace(/\\/g, '/')}`;
+  return pathToFileUrl(asset.sourcePath);
 }
 function thumbUrl(asset: Asset): string | null {
-  const t = asset.thumbnail;
-  if (!t) return null;
-  if (t.startsWith('blob:') || t.startsWith('data:') || t.startsWith('http') || t.startsWith('sample-assets/') || t.startsWith('./')) return t;
-  return `file://${t.replace(/\\/g, '/')}`;
+  return asset.thumbnail ? pathToFileUrl(asset.thumbnail) : null;
 }
 
 /* ---------------- Top bar ---------------- */
@@ -249,13 +249,32 @@ function Preview() {
     const v = videoRef.current;
     if (v && videoClip) {
       const t = videoClip.in + (playhead - videoClip.start);
-      if (Math.abs(v.currentTime - t) > 0.35) v.currentTime = t;
+      // Frame-accurate scrubbing: while paused, correct even small drift;
+      // while playing, keep the loose tolerance so playback is not jittery.
+      if (Math.abs(v.currentTime - t) > (playing ? 0.35 : 0.04)) v.currentTime = t;
       if (playing && v.paused) void v.play().catch(() => undefined);
       if (!playing && !v.paused) v.pause();
-      v.volume = videoClip.properties.volume;
+      const vTrack = project.tracks.find(tr => tr.id === videoClip.trackId);
+      v.volume = vTrack?.muted ? 0 : videoClip.properties.volume;
       v.style.opacity = String(videoClip.properties.opacity);
     }
-  }, [playhead, playing, videoClip]);
+  }, [playhead, playing, videoClip, project]);
+
+  // Audio preview sync — the <audio> element used to be rendered but NEVER
+  // driven: no seek, no play/pause, no volume, so timeline audio was silent
+  // in the preview no matter what. Mirror the video wiring, honouring the
+  // track's mute toggle and the clip's volume property.
+  useEffect(() => {
+    const a = audioRef.current;
+    if (!a) return;
+    if (!audioClip) { if (!a.paused) a.pause(); return; }
+    const t = audioClip.in + (playhead - audioClip.start);
+    if (Math.abs(a.currentTime - t) > (playing ? 0.35 : 0.04)) a.currentTime = t;
+    if (playing && a.paused) void a.play().catch(() => undefined);
+    if (!playing && !a.paused) a.pause();
+    const aTrack = project.tracks.find(tr => tr.id === audioClip.trackId);
+    a.volume = aTrack?.muted ? 0 : audioClip.properties.volume;
+  }, [playhead, playing, audioClip, project]);
 
   useEffect(() => {
     if (!playing) { cancelAnimationFrame(rafRef.current); return; }
@@ -278,7 +297,10 @@ function Preview() {
   const dragCharRef = useRef<{ clipId: string; startX: number; startY: number; origX: number; origY: number } | null>(null);
   const onCharMouseDown = (e: React.MouseEvent, clip: Clip) => {
     e.stopPropagation();
+    const cTrack = useStore.getState().project.tracks.find(t => t.id === clip.trackId);
+    if (cTrack?.locked) { useStore.getState().setNotice(`Track "${cTrack.name}" is locked.`); return; }
     useStore.getState().select(clip.id);
+    useStore.getState().beginHistory(); // pre-drag snapshot — undo must restore the pre-drag position
     const st = useStore.getState();
     const eff = sampleTransformProps(clip, st.playhead);
     dragCharRef.current = { clipId: clip.id, startX: e.clientX, startY: e.clientY, origX: eff.x, origY: eff.y };
@@ -292,7 +314,6 @@ function Preview() {
       if (!d) return;
       const s2 = useStore.getState();
       const c2 = s2.project.clips.find(c => c.id === d.clipId);
-      s2.setProjectSettings({}); // commit one history entry for the drag
       if (s2.keyframeRecord && c2) {
         s2.addTransformKeyframes(d.clipId, { x: c2.properties.x, y: c2.properties.y }, s2.playhead);
         s2.setNotice(`Keyframe recorded at ${s2.playhead.toFixed(2)}s — x/y on "${c2.name}".`);
@@ -416,50 +437,59 @@ function Timeline() {
     return pts;
   }, [project, playhead]);
 
-  const onClipMouseDown = (e: React.MouseEvent, clip: Clip, mode: 'move' | 'start' | 'end') => {
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [addMenu, setAddMenu] = useState(false);
+  const [menu, setMenu] = useState<{ x: number; y: number; clipId: string } | null>(null);
+  const onClipMouseDown = (e: React.MouseEvent, clip: Clip) => {
     e.stopPropagation();
+    if (e.button !== 0) return; // right/middle click: context menu / OS behaviour
     const track = project.tracks.find(t => t.id === clip.trackId);
     if (track?.locked) { s.setNotice(`Track "${track.name}" is locked.`); return; }
     s.select(clip.id);
-    dragRef.current = { clipId: clip.id, mode, startX: e.clientX, origStart: clip.start };
+    // Record the pre-drag snapshot ONCE. Mutations below use commit=false;
+    // without this, undo after a drag restored the post-drag state (the old
+    // code "committed" on mouse-up, pushing the already-mutated project).
+    s.beginHistory();
+    setDragId(clip.id);
+    dragRef.current = { clipId: clip.id, mode: 'move', startX: e.clientX, origStart: clip.start };
     const onMove = (ev: MouseEvent) => {
       const d = dragRef.current; if (!d) return;
       const delta = (ev.clientX - d.startX) / pxPerSec;
-      const cur = useStore.getState().project.clips.find(c => c.id === d.clipId); if (!cur) return;
-      if (d.mode === 'move') {
-        let ns = Math.max(0, d.origStart + delta);
-        if (snapOn) { const threshold = 8 / pxPerSec; for (const pt of snapPoints()) if (Math.abs(pt - ns) < threshold) ns = pt; }
-        s.moveClipTo(d.clipId, ns, false);
-      } else {
-        s.trimClipTo(d.clipId, d.mode, cur.start + (d.mode === 'end' ? cur.duration : 0) + (d.mode === 'start' ? delta : delta), false);
-        // simpler robust trim: recompute from pointer position below
+      let ns = Math.max(0, d.origStart + delta);
+      // Snap the dragged edge AND the clip's far edge to playhead / other
+      // clips' edges (CapCut-style magnetic timeline), within 8 px.
+      if (snapOn) {
+        const cur = useStore.getState().project.clips.find(c => c.id === d.clipId); if (!cur) return;
+        const threshold = 8 / pxPerSec;
+        for (const pt of snapPoints()) {
+          if (Math.abs(pt - ns) < threshold) { ns = pt; break; }
+          if (Math.abs(pt - (ns + cur.duration)) < threshold) { ns = pt - cur.duration; break; }
+        }
       }
+      s.moveClipTo(d.clipId, ns, false);
     };
     const onUp = () => {
-      const d = dragRef.current; dragRef.current = null;
+      dragRef.current = null;
+      setDragId(null);
       window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp);
-      if (d) {
-        // push history entry by re-committing current project state
-        const st = useStore.getState();
-        st.setProjectSettings({});
-        void st;
-      }
     };
     window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp);
   };
 
-  // Precise trim using pointer position on the timeline (overrides delta approach)
+  // Precise trim using pointer position on the timeline
   const onTrimDown = (e: React.MouseEvent, clip: Clip, edge: 'start' | 'end') => {
     e.stopPropagation();
     const track = project.tracks.find(t => t.id === clip.trackId);
     if (track?.locked) { s.setNotice(`Track "${track.name}" is locked.`); return; }
     s.select(clip.id);
+    s.beginHistory(); // one undo step for the whole trim drag (see onClipMouseDown)
+    setDragId(clip.id);
     const onMove = (ev: MouseEvent) => {
       const fake = { clientX: ev.clientX } as React.MouseEvent;
       const t = timeFromEvent(fake);
       s.trimClipTo(clip.id, edge, t, false);
     };
-    const onUp = () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); useStore.getState().setProjectSettings({}); };
+    const onUp = () => { setDragId(null); window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
     window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp);
   };
 
@@ -470,9 +500,15 @@ function Timeline() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? s.redo() : s.undo(); }
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); s.redo(); }
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') s.copySelected();
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') { e.preventDefault(); s.cutSelected(); }
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') s.paste();
       else if (e.key === 'Delete' || e.key === 'Backspace') s.deleteSelected();
       else if (e.key === ' ') { e.preventDefault(); s.setPlaying(!s.playing); }
+      else if (e.key.toLowerCase() === 's' && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); s.splitAtPlayhead(); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); s.setPlayhead(Math.max(0, s.playhead - (e.shiftKey ? 1 : 1 / s.project.fps))); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); s.setPlayhead(s.playhead + (e.shiftKey ? 1 : 1 / s.project.fps)); }
+      else if (e.key === 'Home') { e.preventDefault(); s.setPlayhead(0); }
+      else if (e.key === 'End') { e.preventDefault(); s.setPlayhead(projectDuration(s.project)); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -486,7 +522,7 @@ function Timeline() {
         <button className={toolBtn} onClick={s.undo} disabled={!s.canUndo} title="Undo (Ctrl+Z)"><Undo2 size={19} /></button>
         <button className={toolBtn} onClick={s.redo} disabled={!s.canRedo} title="Redo (Ctrl+Shift+Z)"><Redo2 size={19} /></button>
         <span className="w-px h-5 bg-nx-border mx-1" />
-        <button className={toolBtn} onClick={s.splitAtPlayhead} title="Split selected clip at playhead"><Scissors size={19} /></button>
+        <button className={toolBtn} onClick={s.splitAtPlayhead} title="Split clip at playhead (S)"><Scissors size={19} /></button>
         <button className={toolBtn} onClick={s.copySelected} disabled={!s.selectedClipId} title="Copy (Ctrl+C)"><Copy size={19} /></button>
         <button className={toolBtn} onClick={s.paste} disabled={!s.clipboard} title="Paste (Ctrl+V)"><ClipboardPaste size={19} /></button>
         <button className={toolBtn} onClick={s.duplicateSelected} disabled={!s.selectedClipId} title="Duplicate clip"><Plus size={19} /></button>
@@ -507,13 +543,23 @@ function Timeline() {
               ))}
             </div>
           </div>
-          {project.tracks.map(track => (
+          {project.tracks.map(track => {
+            const isActiveTrack = (s.selectedTrackId ?? project.clips.find(c => c.id === s.selectedClipId)?.trackId) === track.id;
+            return (
             <div key={track.id} className="flex border-b border-nx-border/60">
-              <div className="w-[124px] shrink-0 flex items-center gap-1 px-2 h-[38px] bg-[#12173A] border-r border-nx-border sticky left-0 z-10"
-                style={{ boxShadow: `inset 3px 0 0 ${track.kind === 'audio' ? '#16B9FE' : track.kind === 'text' ? '#2DD4BF' : track.kind === 'effect' ? '#C084FC' : track.kind === 'character' ? '#8B5CF6' : '#60A5FA'}` }}>
-                <button onClick={() => s.toggleTrack(track.id, 'visible')} title="Toggle visibility">{track.visible ? <Eye size={15} /> : <EyeOff size={15} className="opacity-50" />}</button>
-                <span className="text-[11.5px] font-medium flex-1 truncate flex items-center gap-1">{track.kind === 'audio' ? <Music size={13} /> : track.kind === 'text' ? <Type size={13} /> : track.kind === 'effect' ? <Sparkles size={13} /> : track.kind === 'character' ? <User size={13} /> : <Film size={13} />}{track.name}</span>
-                <button onClick={() => s.toggleTrack(track.id, 'locked')} title="Lock track">{track.locked ? <Lock size={13} /> : <LockOpen size={13} className="opacity-60" />}</button>
+              <div onClick={() => s.selectTrack(track.id)}
+                className={`w-[124px] shrink-0 flex items-center gap-1 px-2 h-[38px] border-r border-nx-border sticky left-0 z-10 cursor-pointer transition-colors ${isActiveTrack ? 'bg-[#232B5C]' : 'bg-[#12173A]'} ${track.visible ? '' : 'opacity-55'}`}
+                style={{ boxShadow: `inset 3px 0 0 ${track.kind === 'audio' ? '#16B9FE' : track.kind === 'text' ? '#2DD4BF' : track.kind === 'effect' ? '#C084FC' : track.kind === 'character' ? '#8B5CF6' : '#60A5FA'}` }}
+                title={`${track.name} — click to select this track`}>
+                <button onClick={e => { e.stopPropagation(); s.toggleTrack(track.id, 'visible'); }} className="p-0.5 rounded hover:bg-white/10" title={track.visible ? 'Hide track (preview + export skip it)' : 'Show track'}>{track.visible ? <Eye size={15} /> : <EyeOff size={15} className="opacity-70" />}</button>
+                <span className={`text-[11.5px] flex-1 truncate flex items-center gap-1 ${isActiveTrack ? 'font-semibold text-white' : 'font-medium'} ${track.visible ? '' : 'line-through decoration-white/50'}`}>{track.kind === 'audio' ? <Music size={13} /> : track.kind === 'text' ? <Type size={13} /> : track.kind === 'effect' ? <Sparkles size={13} /> : track.kind === 'character' ? <User size={13} /> : <Film size={13} />}{track.name}</span>
+                {track.kind === 'audio' && (
+                  <button onClick={e => { e.stopPropagation(); s.toggleTrack(track.id, 'muted'); }} className={`p-0.5 rounded hover:bg-white/10 relative ${track.muted ? 'text-red-300' : ''}`} title={track.muted ? 'Unmute track' : 'Mute track'}>
+                    <Volume2 size={14} className={track.muted ? 'opacity-80' : ''} />
+                    {track.muted && <span className="absolute left-1/2 top-1/2 w-[16px] h-[1.8px] bg-red-400 -translate-x-1/2 -translate-y-1/2 -rotate-45 rounded" />}
+                  </button>
+                )}
+                <button onClick={e => { e.stopPropagation(); s.toggleTrack(track.id, 'locked'); }} className={`p-0.5 rounded hover:bg-white/10 ${track.locked ? 'text-amber-300 bg-amber-400/15' : ''}`} title={track.locked ? 'Unlock track' : 'Lock track (blocks move / trim / split / delete)'}>{track.locked ? <Lock size={13} /> : <LockOpen size={13} className="opacity-60" />}</button>
               </div>
               <div className="relative flex-1 h-[38px]" onMouseDown={e => { if (e.target === e.currentTarget) s.setPlayhead(timeFromEvent(e)); }}>
                 {project.clips.filter(c => c.trackId === track.id).map(clip => {
@@ -524,16 +570,22 @@ function Timeline() {
                     effect: 'linear-gradient(90deg,#8A2BE2,#7A2C98 55%,#5B21B6)',
                   };
                   const thumb = asset ? (thumbUrl(asset) || (asset.kind !== 'audio' ? assetUrl(asset) : null)) : null;
+                  const isDragging = dragId === clip.id;
                   return (
-                    <div key={clip.id} onMouseDown={e => onClipMouseDown(e, clip, 'move')}
+                    <div key={clip.id} onMouseDown={e => onClipMouseDown(e, clip)}
+                      onContextMenu={e => { e.preventDefault(); e.stopPropagation(); s.select(clip.id); setMenu({ x: e.clientX, y: e.clientY, clipId: clip.id }); }}
                       onDoubleClick={() => s.setSidePanelTab('properties')}
-                      title={`${clip.name} — drag to move, edges to trim, double-click to show the docked Properties panel`}
-                      className={`absolute top-[4px] h-[30px] rounded-[8px] border overflow-hidden select-none transition-shadow ${s.selectedClipId === clip.id ? 'border-white z-10 shadow-[0_0_0_1.5px_rgba(255,255,255,.85),0_0_14px_rgba(139,92,246,.75)]' : 'border-white/25 shadow-[inset_0_0_0_1px_rgba(255,255,255,.12),0_1px_3px_rgba(0,0,0,.45)]'} ${track.visible ? '' : 'opacity-40'}`}
+                      title={`${clip.name} — drag to move, edges to trim, right-click for menu, double-click for Properties`}
+                      className={`group absolute top-[4px] h-[30px] rounded-[8px] border overflow-hidden select-none ${isDragging ? 'cursor-grabbing opacity-90 z-30 shadow-[0_10px_24px_rgba(0,0,0,.6),0_0_0_2px_rgba(255,255,255,.9)] scale-y-110' : 'transition-shadow cursor-grab'} ${s.selectedClipId === clip.id ? 'border-white z-10 shadow-[0_0_0_1.5px_rgba(255,255,255,.85),0_0_14px_rgba(139,92,246,.75)]' : 'border-white/25 shadow-[inset_0_0_0_1px_rgba(255,255,255,.12),0_1px_3px_rgba(0,0,0,.45)]'} ${track.visible ? '' : 'opacity-40'}`}
                       style={{ left: clip.start * pxPerSec, width: Math.max(14, clip.duration * pxPerSec), background: fills[clip.type] || '#232A5E' }}>
-                      <div className="absolute left-0 top-0 bottom-0 w-[7px] cursor-ew-resize z-20" onMouseDown={e => onTrimDown(e, clip, 'start')} />
-                      <div className="absolute right-0 top-0 bottom-0 w-[7px] cursor-ew-resize z-20" onMouseDown={e => onTrimDown(e, clip, 'end')} />
+                      <div className="absolute left-0 top-0 bottom-0 w-[9px] cursor-ew-resize z-20 flex items-center justify-start hover:bg-white/25 rounded-l-[8px]" onMouseDown={e => onTrimDown(e, clip, 'start')}>
+                        <span className={`w-[3px] h-[16px] ml-[2px] rounded bg-white/95 shadow ${s.selectedClipId === clip.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'} transition-opacity`} />
+                      </div>
+                      <div className="absolute right-0 top-0 bottom-0 w-[9px] cursor-ew-resize z-20 flex items-center justify-end hover:bg-white/25 rounded-r-[8px]" onMouseDown={e => onTrimDown(e, clip, 'end')}>
+                        <span className={`w-[3px] h-[16px] mr-[2px] rounded bg-white/95 shadow ${s.selectedClipId === clip.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'} transition-opacity`} />
+                      </div>
                       {(clip.type === 'video' || clip.type === 'image') && thumb && (
-                        <div className="absolute inset-0 opacity-90" style={{ backgroundImage: `url(${thumb})`, backgroundRepeat: 'repeat-x', backgroundSize: 'auto 100%' }} />
+                        <div className="absolute inset-0 opacity-90" style={{ backgroundImage: cssImageUrl(thumb), backgroundRepeat: 'repeat-x', backgroundSize: 'auto 100%' }} />
                       )}
                       {clip.type === 'character' && thumb && (
                         <img src={thumb} alt={clip.name} className="absolute left-1/2 -translate-x-1/2 bottom-0 h-[30px] w-[30px] object-cover rounded-t-md" />
@@ -558,13 +610,54 @@ function Timeline() {
                 })}
               </div>
             </div>
-          ))}
-          <div className="absolute top-0 bottom-0 z-30 pointer-events-none" style={{ left: 124 + playhead * pxPerSec, transition: 'left .07s linear' }}>
+            );
+          })}
+          <div className="flex border-b border-nx-border/60">
+            <div className="w-[124px] shrink-0 bg-[#12173A] border-r border-nx-border sticky left-0 z-10 flex items-center px-2 h-[30px]">
+              <button onClick={() => setAddMenu(o => !o)} className="flex items-center gap-1 text-[11px] font-medium text-nx-muted hover:text-white px-1.5 py-1 rounded hover:bg-white/10" title="Add a new track">
+                <Plus size={13} /> Add track
+              </button>
+              {addMenu && (
+                <div className="absolute left-2 bottom-[32px] z-40 nx-panel p-1 w-[132px] shadow-2xl" style={{ background: '#1B2150' }}>
+                  {([['video', 'Video track', Film], ['audio', 'Audio track', Music], ['text', 'Text track', Type]] as const).map(([kind, label, Icon]) => (
+                    <button key={kind} onClick={() => { s.addTrack(kind); setAddMenu(false); }} className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-[12px] hover:bg-nx-primary/40 text-left">
+                      <Icon size={14} /> {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="flex-1 h-[30px]" />
+          </div>
+          <div className="absolute top-0 bottom-0 z-30 pointer-events-none" style={{ left: 124 + playhead * pxPerSec }}>
             <div className="w-[2px] h-full bg-[#38BDF8] shadow-[0_0_8px_rgba(56,189,248,.9)]" />
             <div className="w-[11px] h-[11px] bg-[#38BDF8] rotate-45 -ml-[4.5px] mt-[1px] rounded-[2px] shadow-[0_0_8px_rgba(56,189,248,.9)]" />
           </div>
         </div>
       </div>
+      {menu && (() => {
+        const mClip = project.clips.find(c => c.id === menu.clipId);
+        const mTrack = mClip ? project.tracks.find(t => t.id === mClip.trackId) : undefined;
+        const locked = !!mTrack?.locked;
+        if (!mClip) return null;
+        const item = "w-full flex items-center gap-2 px-2.5 py-[7px] rounded text-[12.5px] text-left hover:bg-nx-primary/40 disabled:opacity-40 disabled:hover:bg-transparent";
+        const act = (fn: () => void) => () => { fn(); setMenu(null); };
+        return (
+          <div className="fixed inset-0 z-50" onMouseDown={() => setMenu(null)} onContextMenu={e => { e.preventDefault(); setMenu(null); }}>
+            <div className="fixed nx-panel p-1 w-[196px] shadow-2xl" style={{ left: Math.min(menu.x, window.innerWidth - 210), top: Math.min(menu.y, window.innerHeight - 260), background: '#1B2150' }}
+              onMouseDown={e => e.stopPropagation()}>
+              <div className="px-2.5 py-1.5 text-[10.5px] uppercase tracking-wide text-nx-muted truncate">{mClip.name}{locked ? ' — track locked' : ''}</div>
+              <button className={item} disabled={locked} onClick={act(() => s.splitAtPlayhead())}><Scissors size={14} /> Split at Playhead <span className="ml-auto text-nx-muted text-[11px]">S</span></button>
+              <button className={item} disabled={locked} onClick={act(() => s.duplicateSelected())}><Plus size={14} /> Duplicate</button>
+              <button className={item} onClick={act(() => s.copySelected())}><Copy size={14} /> Copy <span className="ml-auto text-nx-muted text-[11px]">Ctrl+C</span></button>
+              <button className={item} disabled={locked} onClick={act(() => s.cutSelected())}><Scissors size={14} className="rotate-90" /> Cut <span className="ml-auto text-nx-muted text-[11px]">Ctrl+X</span></button>
+              <button className={item} disabled={locked} onClick={act(() => s.deleteSelected())}><Trash2 size={14} /> Delete <span className="ml-auto text-nx-muted text-[11px]">Del</span></button>
+              <div className="h-px bg-nx-border my-1" />
+              <button className={item} onClick={act(() => s.setSidePanelTab('properties'))}><Settings size={14} /> Properties</button>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
@@ -667,13 +760,13 @@ function NvidiaPanel({ compact }: { compact?: boolean }) {
       <label className="text-[12px] text-nx-muted">Model</label>
       <input value={ai.model} onChange={e => setAi({ ...ai, model: e.target.value })} onBlur={() => save({ model: ai.model })} list="nx-model-quickpicks" className="nx-field rounded-lg px-2.5 py-[7px] text-[12.5px] w-full" />
       <datalist id="nx-model-quickpicks">
-        <option value="nvidia/nemotron-3-ultra-550b-a55b">Recommended — NVIDIA flagship (default)</option>
-        <option value="moonshotai/kimi-k3.1-pro">Kimi K3.1 Pro — 1M context, structured output</option>
-        <option value="nvidia/nemotron-3.5-lightning-30b-a3b">Nemotron 3.5 Lightning — fast</option>
-        <option value="mistralai/mistral-large-4-1t-a52b">Mistral Large 4</option>
-        <option value="z-ai/glm-5.3-flash">GLM 5.3 Flash</option>
+        <option value="nvidia/nemotron-3-ultra-550b-a55b">Best quality (default)</option>
+        <option value="z-ai/glm-5.3-flash">Fast + high quality</option>
+        <option value="nvidia/nemotron-3.5-lightning-30b-a3b">Fastest replies</option>
+        <option value="nvidia/nemotron-3.5-bolt-e4b">Fast + most reliable</option>
+        <option value="moonshotai/kimi-k3.1-pro">Long context + structured output</option>
       </datalist>
-      <p className="text-[10.5px] text-nx-muted leading-relaxed -mt-1">Quick picks verified live on NVIDIA's API (Dec 2026). Any custom model id can still be typed in.</p>
+      <p className="text-[10.5px] text-nx-muted leading-relaxed -mt-1">Quick picks verified live on NVIDIA's API (Dec 2026) and labelled by measured probe speed/reliability. Any custom model id can still be typed in.</p>
       <label className="text-[12px] text-nx-muted">Base URL</label>
       <input value={ai.baseUrl} onChange={e => setAi({ ...ai, baseUrl: e.target.value })} onBlur={() => save({ baseUrl: ai.baseUrl })} className="nx-field rounded-lg px-2.5 py-[7px] text-[12px] w-full" />
       </>)}
@@ -1036,17 +1129,22 @@ function defaultPropertiesLocal() {
  * editor — presets, lip-sync, blink, character move/keyframe and background
  * zoom/pan, all real and wired to preview + timeline. Clip Properties is
  * docked here too (correction #2 — it does NOT float). */
-function PropSlider({ label, value, min, max, step, onChange, onCommit }: { label: string; value: number; min: number; max: number; step: number; onChange: (n: number) => void; onCommit?: () => void }) {
+function PropSlider({ label, value, min, max, step, onChange, onBegin }: { label: string; value: number; min: number; max: number; step: number; onChange: (n: number) => void; onBegin?: () => void }) {
+  // History model: onChange mutates with commit=false for live feedback, so
+  // the caller records ONE pre-edit snapshot via onBegin at interaction
+  // start (pointer-down on the slider / focus on the number field). The old
+  // onCommit-on-pointer-up pattern pushed the ALREADY-edited project as the
+  // undo snapshot, which made Ctrl+Z after any slider drag a no-op.
   return (
     <label className="flex items-center gap-2 text-[11.5px] text-nx-muted">
       <span className="w-[62px] shrink-0">{label}</span>
       <input type="range" min={min} max={max} step={step} value={value}
         onChange={e => onChange(parseFloat(e.target.value))}
-        onPointerUp={onCommit} onBlur={onCommit}
+        onPointerDown={onBegin}
         className="flex-1 accent-[#7C3AED] min-w-0" />
       <input type="number" min={min} max={max} step={step} value={Number(value.toFixed(2))}
         onChange={e => { onChange(parseFloat(e.target.value) || 0); }}
-        onBlur={onCommit}
+        onFocus={onBegin}
         className="w-[58px] bg-nx-panel2 border border-nx-border rounded-md px-1.5 py-0.5 text-white text-[11.5px]" />
     </label>
   );
@@ -1087,7 +1185,7 @@ function DockedSidePanel() {
     || charClips[0];
   const bgClip = project.clips.find(c => c.id === selectedClipId && (c.type === 'image' || c.type === 'video'))
     || clipsAtTime(project, playhead).find(c => c.type === 'image' || c.type === 'video');
-  const commitProps = () => useStore.getState().setProjectSettings({});
+  const beginProps = () => useStore.getState().beginHistory();
   const tp = target ? sampleTransformProps(target, playhead) : null;
   const transformKfs = target ? target.keyframes.filter(k => ['x', 'y', 'scale', 'rotation', 'opacity'].includes(k.property)) : [];
 
@@ -1115,11 +1213,11 @@ function DockedSidePanel() {
               <>
                 <div className="flex flex-col gap-1.5">
                   <div className="font-semibold text-[12px]">Character transform <span className="text-nx-muted font-normal">(live in preview — or drag the character)</span></div>
-                  <PropSlider label="Pos X" value={tp.x} min={-600} max={600} step={1} onChange={n => s.setClipProps(target.id, { x: n }, false)} onCommit={commitProps} />
-                  <PropSlider label="Pos Y" value={tp.y} min={-400} max={400} step={1} onChange={n => s.setClipProps(target.id, { y: n }, false)} onCommit={commitProps} />
-                  <PropSlider label="Scale" value={tp.scale} min={0.1} max={4} step={0.05} onChange={n => s.setClipProps(target.id, { scale: n }, false)} onCommit={commitProps} />
-                  <PropSlider label="Rotation" value={tp.rotation} min={-180} max={180} step={1} onChange={n => s.setClipProps(target.id, { rotation: n }, false)} onCommit={commitProps} />
-                  <PropSlider label="Opacity" value={tp.opacity} min={0} max={1} step={0.01} onChange={n => s.setClipProps(target.id, { opacity: n }, false)} onCommit={commitProps} />
+                  <PropSlider label="Pos X" value={tp.x} min={-600} max={600} step={1} onChange={n => s.setClipProps(target.id, { x: n }, false)} onBegin={beginProps} />
+                  <PropSlider label="Pos Y" value={tp.y} min={-400} max={400} step={1} onChange={n => s.setClipProps(target.id, { y: n }, false)} onBegin={beginProps} />
+                  <PropSlider label="Scale" value={tp.scale} min={0.1} max={4} step={0.05} onChange={n => s.setClipProps(target.id, { scale: n }, false)} onBegin={beginProps} />
+                  <PropSlider label="Rotation" value={tp.rotation} min={-180} max={180} step={1} onChange={n => s.setClipProps(target.id, { rotation: n }, false)} onBegin={beginProps} />
+                  <PropSlider label="Opacity" value={tp.opacity} min={0} max={1} step={0.01} onChange={n => s.setClipProps(target.id, { opacity: n }, false)} onBegin={beginProps} />
                   <label className="flex items-center gap-2 text-[11.5px] text-nx-muted cursor-pointer">
                     <input type="checkbox" checked={!!target.properties.flipX} onChange={e => s.setClipProps(target.id, { flipX: e.target.checked })} className="accent-[#7C3AED] w-[14px] h-[14px]" />
                     Flip horizontal
@@ -1156,9 +1254,9 @@ function DockedSidePanel() {
               <div className="border-t border-nx-border pt-2.5 flex flex-col gap-1.5">
                 <div className="font-semibold text-[12px]">Background <span className="text-nx-muted font-normal">({bgClip.name})</span></div>
                 {(() => { const bp = sampleTransformProps(bgClip, playhead); return (<>
-                  <PropSlider label="Zoom" value={bp.scale} min={0.5} max={4} step={0.05} onChange={n => s.setClipProps(bgClip.id, { scale: n }, false)} onCommit={commitProps} />
-                  <PropSlider label="Pan X" value={bp.x} min={-800} max={800} step={1} onChange={n => s.setClipProps(bgClip.id, { x: n }, false)} onCommit={commitProps} />
-                  <PropSlider label="Pan Y" value={bp.y} min={-500} max={500} step={1} onChange={n => s.setClipProps(bgClip.id, { y: n }, false)} onCommit={commitProps} />
+                  <PropSlider label="Zoom" value={bp.scale} min={0.5} max={4} step={0.05} onChange={n => s.setClipProps(bgClip.id, { scale: n }, false)} onBegin={beginProps} />
+                  <PropSlider label="Pan X" value={bp.x} min={-800} max={800} step={1} onChange={n => s.setClipProps(bgClip.id, { x: n }, false)} onBegin={beginProps} />
+                  <PropSlider label="Pan Y" value={bp.y} min={-500} max={500} step={1} onChange={n => s.setClipProps(bgClip.id, { y: n }, false)} onBegin={beginProps} />
                 </>); })()}
                 <p className="text-[10.5px] text-nx-muted">Brightness/blur are not part of the clip property system yet, so they are not offered here.</p>
               </div>

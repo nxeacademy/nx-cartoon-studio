@@ -1,5 +1,21 @@
 # NX Cartoon Studio — Roadmap & Task List
 
+## Standing QA rule (Boss, 2026-12-03 — applies to EVERY pass, phase and release)
+
+> "সব complete করে 10 বার check করবা, update-এর উপর update করবা, সব perfect না করা পর্যন্ত।"
+> — Finish everything, then check it again and again; keep updating on top of
+> updates until everything is perfect.
+
+Operationalized (the "10" means repeated verification cycles, not a literal
+count): after any pass's fixes, run the FULL verification cycle — complete
+test suite + TypeScript build + the driven editor flows (import incl.
+spaced/Bangla file names, timeline thumbnails, track toggles, clip
+operations + undo, preview sync, save/open round-trip, export scenario) +
+screenshot review. If a cycle finds ANY failure, fix it and RESTART the
+cycle count. A pass is done only after **two consecutive full cycles come
+back completely clean**. Every report must state how many cycles ran, what
+each failing cycle found, and cite the final two clean cycles as evidence.
+
 ## Phase 1 — Foundation ✅ (this build)
 - [x] Electron + React + TS + Vite + Tailwind + Zustand scaffold
 - [x] Secure main/preload (contextIsolation, no nodeIntegration, validated IPC)
@@ -141,6 +157,113 @@ Boss corrected the float scope twice; this is the FINAL, authoritative version:
   screen, splash screen, custom scrollbars/tooltips are implemented. Future
   NEW UI-improvement categories beyond these still require Boss's
   confirmation first.
+
+## Editor Hardening Pass — v0.4.1 (2026-12-03) ✅
+
+Boss tested the real v0.4.0 EXE and ordered: "make it like working CapCut",
+track side "CapCut edit type, best, zero bugs". This pass hunted bugs by
+driving the editor flows like a user (headless-Chromium interaction against
+the built app + store-level tests + real FFmpeg exports). 216/216 tests
+(185 baseline + 31 new), TS build clean, zero console errors in QA.
+
+### Buglog (symptom → root cause → fix → proof)
+1. **Timeline thumbnails missing for files with spaces** (Boss's
+   "Our Village_ A Peaceful Village.png" showed dark labels) → clip
+   filmstrip used an UNQUOTED CSS `url()` and every `file://` URL was built
+   by raw string concat (spaces/`#`/`%`/Bangla names all broke) → new
+   `src/shared/fileUrl.ts` (`pathToFileUrl` percent-encodes per segment,
+   keeps the Windows drive colon; `cssImageUrl` always quotes), wired into
+   App.tsx, CharacterStudio.tsx and the main-process `media:file-url` IPC →
+   8 unit tests (spaced + Bangla + `#` names) + QA screenshot (a): imported
+   spaced/Bangla PNGs show real picture filmstrips.
+2. **Undo after ANY drag was a silent no-op** (clip drags, trims, preview
+   character drags, Animation-panel sliders) → handlers mutated with
+   commit=false, then "committed" on mouse-up via `setProjectSettings({})`,
+   pushing the ALREADY-mutated project as the undo snapshot → new store
+   action `beginHistory()` records the pre-drag snapshot once at
+   pointer-down; all mouse-up commit hacks deleted → regression tests
+   (one Ctrl+Z undoes a whole multi-step drag) + live Ctrl+Z checks in QA.
+3. **Track lock was cosmetic** → only the timeline mouse handlers checked
+   it; Delete key, toolbar, split, paste, property panels and keyframe
+   tools all bypassed it → store-level `lockedGuard`/`trackLockedGuard`
+   now block move/trim/split/delete/duplicate/cut/paste/add/keyframes on
+   locked tracks with a clear notice → 6 store tests + QA: dragging a
+   Character clip on the locked track is refused with a notice (shot b).
+4. **Preview audio never played** → the `<audio>` element was rendered but
+   had NO sync/play/volume effect at all → new effect mirrors the video
+   wiring (seek to clip offset, play/pause with transport, clip volume,
+   track mute) → QA: muting the Audio track drives the real element's
+   volume 1 → 0.
+5. **Play at the end stalled** → pressing Play/Space with the playhead at
+   the project end stopped instantly → `setPlaying(true)` now rewinds to 0
+   first (CapCut behaviour) → store test + QA (End, Space → playback
+   restarts, timecode advancing from 00:00).
+6. **Split silently split the WRONG clip** → with a selected clip on a
+   locked track, split fell back to any other clip under the playhead
+   (found by the new lock tests) → split now means the SELECTED clip
+   (locked/outside → explicit notice); fallback only with no selection.
+7. **Missing editor basics** → no Ctrl+X cut, no S split key, no arrow-key
+   frame step, no clip context menu, no track mute button, no add-track,
+   no selected-track highlight, invisible trim handles, no drag feedback →
+   all added: Ctrl+X/S/arrows (±1 frame, Shift ±1 s)/Home/End, right-click
+   menu (Split/Duplicate/Copy/Cut/Delete/Properties), CapCut-style track
+   headers (type icon + name, eye that really hides in preview — verified
+   by screenshot, amber lock state, audio mute toggle, selected-track
+   highlight), "+ Add track" menu (Video/Audio/Text, numbered, grouped,
+   undoable), white trim grips on hover/selection, drag lift/shadow,
+   snapping now also snaps the clip's far edge. Playhead's 70 ms CSS
+   transition (made it lag real time) removed.
+8. **Model quick-picks** updated to the probe-refined set with speed
+   labels: Ultra 550B "Best quality (default)", GLM-5.3-Flash "Fast +
+   high quality", Lightning "Fastest replies", Bolt E4B "Fast + most
+   reliable", Kimi K3.1 Pro "Long context + structured output" (field
+   stays editable).
+
+### Verified end-to-end in this pass
+- Import: spaced + Bangla (`আমার ছবি #2.png`) file names via drag-drop →
+  library tiles + timeline filmstrips render (screenshot a).
+- Track states: Text hidden → overlay gone from preview; Character locked
+  → drag refused (screenshot b). Context menu open + Duplicate via menu +
+  Ctrl+Z undo (screenshot c). Image slideshow playback: playhead/timecode
+  in sync inside a spaced-name image clip (screenshot d).
+- S split, frame-step arrows, audio mute, play-at-end restart — all
+  driven live, zero console errors.
+- Save→open round-trip: store test proves JSON round-trip through
+  `loadProject` is lossless for clips/tracks/assets; autosave recovery
+  driven live (edit → 30 s snapshot → reload → Restore banner → edit
+  intact).
+- Export of Boss's exact scenario (spaced/Bangla image clips + text +
+  audio, Windows-shaped colon+space temp dir) through the shipped graph:
+  `scripts/verify-export-boss-scenario.js` → 10.00 s MP4, h264+aac,
+  non-blank frame from the second segment. Prior verifiers still pass.
+
+### Verification cycles (per the Standing QA rule above)
+- **Dev round 1 — FAILED, fixed:** first run of the new store tests caught
+  split-at-playhead substituting another track's clip for the locked
+  selected clip (bug #6 above). Fixed, tests green.
+- **Dev round 2 — FAILED (QA harness, not the app), fixed:** the first
+  driven QA run's synthetic drop missed the Media Library drop zone and a
+  locator was ambiguous; harness corrected and re-driven green.
+- **Cycle 1, attempt 1 — INTERRUPTED:** the runtime restarted mid-cycle
+  (preview server + /tmp harness lost). Harness moved to persistent
+  storage (`hidden_files/qa-harness/`) and the cycle restarted from zero.
+- **Cycle 1 (restarted) — CLEAN:** 216/216 tests, TS build clean, driven
+  flows qa/qa2/qa3 all pass (import spaced/Bangla, thumbnails, hide/lock,
+  context menu + duplicate + undo, S split, frame-step, mute, play-at-end
+  restart, autosave recovery), Boss-scenario export verified, 4
+  screenshots reviewed, 0 console errors.
+- **Cycle 2 — CLEAN:** identical full cycle, identical results (216/216,
+  build clean, all driven flows pass, all 3 export verifiers pass, 4
+  screenshots reviewed, 0 console errors). Two consecutive clean cycles —
+  pass complete per the rule.
+
+### Known leftovers (honest)
+- Character transforms/keyframes are preview-true but still NOT baked
+  into FFmpeg export (Phase 9 gap, unchanged by this pass).
+- Track header names can truncate at the fixed 124 px width when a track
+  has all three buttons (eye/mute/lock); full name is in the tooltip.
+- Effect-track clips still don't composite in the preview (pre-existing;
+  they render as timeline sparkles only).
 
 ## Master Prompt feature status (honest, 2026-12-03)
 Done: app shell + module nav items, project engine (.nxcs, autosave,

@@ -1,7 +1,7 @@
 import { create } from 'zustand';
-import type { Asset, CharacterProfile, Clip, Project } from '@shared/types';
+import type { Asset, CharacterProfile, Clip, Project, TrackKind } from '@shared/types';
 import { createEmptyProject, defaultProperties, uid } from '@shared/types';
-import { History, clampTrim, moveClip, splitClip } from '@shared/timeline';
+import { History, clampTrim, moveClip, projectDuration, splitClip } from '@shared/timeline';
 import {
   applyCharacterPatch, buildCharacterClip, createCharacterProfile, duplicateCharacter as duplicateCharacterShared,
   normalizeCharacter, restoreCharacterVersion as restoreCharacterShared, saveCharacterVersion as saveCharacterVersionShared,
@@ -78,8 +78,13 @@ interface State {
   deleteSelected(): void;
   duplicateSelected(): void;
   copySelected(): void;
+  cutSelected(): void;
   paste(): void;
   select(id: string | null): void;
+  selectedTrackId: string | null;
+  selectTrack(id: string | null): void;
+  addTrack(kind: TrackKind): void;
+  beginHistory(): void;
   toggleTrack(id: string, field: 'locked' | 'visible' | 'muted'): void;
   setPlayhead(t: number): void;
   setPlaying(b: boolean): void;
@@ -95,10 +100,34 @@ export const useStore = create<State>((set, get) => {
     history.push(snapshot(get().project));
     set({ project: { ...p, updatedAt: new Date().toISOString() }, dirty: true, canUndo: history.canUndo, canRedo: history.canRedo });
   };
+  /** CapCut rule: a locked track's clips cannot be moved, trimmed, split,
+   * deleted, duplicated, pasted onto or re-keyframed — enforced HERE, in the
+   * store, so toolbar buttons, keyboard shortcuts, the context menu and
+   * panel controls are all blocked equally (previously only the timeline's
+   * mouse-drag handler checked the lock, and Delete/Ctrl+V bypassed it). */
+  const lockedGuard = (clipId: string | null): boolean => {
+    if (!clipId) return false;
+    const p = get().project;
+    const clip = p.clips.find(c => c.id === clipId);
+    const track = clip ? p.tracks.find(t => t.id === clip.trackId) : undefined;
+    if (track?.locked) {
+      set({ notice: `Track "${track.name}" is locked — unlock it to edit its clips.` });
+      return true;
+    }
+    return false;
+  };
+  const trackLockedGuard = (trackId: string): boolean => {
+    const track = get().project.tracks.find(t => t.id === trackId);
+    if (track?.locked) {
+      set({ notice: `Track "${track.name}" is locked — unlock it to add clips.` });
+      return true;
+    }
+    return false;
+  };
   return {
     view: 'home',
     project: createSampleProject(),
-    selectedClipId: null, clipboard: null, playhead: 14, playing: false, pxPerSec: 28,
+    selectedClipId: null, selectedTrackId: 'track-video', clipboard: null, playhead: 14, playing: false, pxPerSec: 28,
     dirty: false, notice: null, canUndo: false, canRedo: false,
     openPanel: null,
     setOpenPanel: p => set({ openPanel: p }),
@@ -107,11 +136,13 @@ export const useStore = create<State>((set, get) => {
     sidePanelTab: 'animate',
     setSidePanelTab: t => set({ sidePanelTab: t }),
     setClipProps: (id, patch, doCommit = true) => {
+      if (lockedGuard(id)) return;
       const p = get().project;
       const next = { ...p, clips: p.clips.map(c => c.id === id ? { ...c, properties: { ...c.properties, ...patch } } : c) };
       if (doCommit) commit(next); else set({ project: next, dirty: true });
     },
     addTransformKeyframes: (clipId, props, atTime) => {
+      if (lockedGuard(clipId)) return;
       const p = get().project;
       const clip = p.clips.find(c => c.id === clipId); if (!clip) return;
       const t = Math.round(atTime * 100) / 100;
@@ -120,6 +151,7 @@ export const useStore = create<State>((set, get) => {
       commit({ ...p, clips: p.clips.map(c => c.id === clipId ? { ...c, keyframes: [...kept, ...added].sort((a, b) => a.time - b.time) } : c) });
     },
     deleteKeyframe: (clipId, keyframeId) => {
+      if (lockedGuard(clipId)) return;
       const p = get().project;
       commit({ ...p, clips: p.clips.map(c => c.id === clipId ? { ...c, keyframes: c.keyframes.filter(k => k.id !== keyframeId) } : c) });
     },
@@ -189,9 +221,9 @@ export const useStore = create<State>((set, get) => {
       history.clear();
       // Upgrade legacy character profiles (pre-Phase-4 .nxcs files) on load.
       const project = { ...p, characters: (p.characters || []).map(normalizeCharacter) };
-      set({ project, selectedClipId: null, playhead: 0, dirty: false, canUndo: false, canRedo: false });
+      set({ project, selectedClipId: null, selectedTrackId: project.tracks[0]?.id ?? null, playhead: 0, dirty: false, canUndo: false, canRedo: false });
     },
-    newProject: () => { history.clear(); set({ project: createEmptyProject('Untitled Project'), selectedClipId: null, playhead: 0, dirty: false, canUndo: false, canRedo: false }); },
+    newProject: () => { const p = createEmptyProject('Untitled Project'); history.clear(); set({ project: p, selectedClipId: null, selectedTrackId: p.tracks[0]?.id ?? null, playhead: 0, dirty: false, canUndo: false, canRedo: false }); },
     renameProject: name => commit({ ...get().project, name }),
     setProjectSettings: patch => commit({ ...get().project, ...patch }),
     addAssets: assets => commit({ ...get().project, assets: [...get().project.assets, ...assets] }),
@@ -230,6 +262,7 @@ export const useStore = create<State>((set, get) => {
       const p = get().project;
       const c = p.characters.find(x => x.id === id); if (!c) return;
       const track = p.tracks.find(t => t.kind === 'character') || p.tracks[0];
+      if (trackLockedGuard(track.id)) return;
       const clip = buildCharacterClip(normalizeCharacter(c), track.id, get().playhead, 4);
       if (!clip) { set({ notice: `"${c.name}" has no image yet — add a reference/front view in Character Studio first.` }); return; }
       commit({ ...p, clips: [...p.clips, clip] });
@@ -239,6 +272,7 @@ export const useStore = create<State>((set, get) => {
       const p = get().project;
       const trackKind = asset.kind === 'video' ? 'video' : asset.kind === 'audio' ? 'audio' : asset.kind === 'image' ? 'video' : 'video';
       const track = p.tracks.find(t => t.kind === trackKind) || p.tracks[0];
+      if (trackLockedGuard(track.id)) return;
       const end = p.clips.filter(c => c.trackId === track.id).reduce((m, c) => Math.max(m, c.start + c.duration), 0);
       const dur = asset.duration > 0 ? asset.duration : 5;
       const clip: Clip = {
@@ -253,6 +287,7 @@ export const useStore = create<State>((set, get) => {
     addTextClip: () => {
       const p = get().project;
       const track = p.tracks.find(t => t.kind === 'text')!;
+      if (trackLockedGuard(track.id)) return;
       const clip: Clip = {
         id: uid(), trackId: track.id, assetId: null, name: 'Text', type: 'text',
         start: get().playhead, duration: 4, in: 0, out: 4,
@@ -262,21 +297,25 @@ export const useStore = create<State>((set, get) => {
       set({ selectedClipId: clip.id });
     },
     updateClip: (id, patch, doCommit = true) => {
+      if (lockedGuard(id)) return;
       const p = get().project;
       const next = { ...p, clips: p.clips.map(c => c.id === id ? { ...c, ...patch } : c) };
       if (doCommit) commit(next); else set({ project: next, dirty: true });
     },
     updateClipProps: (id, patch) => {
+      if (lockedGuard(id)) return;
       const p = get().project;
       commit({ ...p, clips: p.clips.map(c => c.id === id ? { ...c, properties: { ...c.properties, ...patch } } : c) });
     },
     moveClipTo: (id, start, doCommit = true) => {
+      if (lockedGuard(id)) return;
       const p = get().project;
       const clip = p.clips.find(c => c.id === id); if (!clip) return;
       const next = { ...p, clips: p.clips.map(c => c.id === id ? moveClip(c, start) : c) };
       if (doCommit) commit(next); else set({ project: next, dirty: true });
     },
     trimClipTo: (id, edge, time, doCommit = true) => {
+      if (lockedGuard(id)) return;
       const p = get().project;
       const clip = p.clips.find(c => c.id === id); if (!clip) return;
       const asset = p.assets.find(a => a.id === clip.assetId);
@@ -286,9 +325,24 @@ export const useStore = create<State>((set, get) => {
     },
     splitAtPlayhead: () => {
       const { project: p, selectedClipId, playhead } = get();
-      const target = p.clips.find(c => c.id === selectedClipId && playhead > c.start && playhead < c.start + c.duration)
-        || p.clips.find(c => playhead > c.start && playhead < c.start + c.duration);
-      if (!target) { set({ notice: 'Place the playhead inside a clip to split it.' }); return; }
+      const lockedIds = new Set(p.tracks.filter(t => t.locked).map(t => t.id));
+      const inside = (c: Clip) => playhead > c.start && playhead < c.start + c.duration;
+      // With a clip selected, split means THAT clip (CapCut semantics) —
+      // never silently substitute another clip under the playhead. Only with
+      // no selection do we fall back to a clip under the playhead.
+      const selected = selectedClipId ? p.clips.find(c => c.id === selectedClipId) : undefined;
+      let target: Clip | undefined;
+      if (selected) {
+        if (lockedIds.has(selected.trackId)) { set({ notice: 'That clip is on a locked track — unlock the track to split it.' }); return; }
+        if (!inside(selected)) { set({ notice: 'Place the playhead inside the selected clip to split it.' }); return; }
+        target = selected;
+      } else {
+        target = p.clips.find(c => inside(c) && !lockedIds.has(c.trackId));
+        if (!target) {
+          if (p.clips.some(c => inside(c))) { set({ notice: 'That clip is on a locked track — unlock the track to split it.' }); return; }
+          set({ notice: 'Place the playhead inside a clip to split it.' }); return;
+        }
+      }
       const pair = splitClip(target, playhead);
       if (!pair) return;
       commit({ ...p, clips: p.clips.flatMap(c => c.id === target.id ? pair : [c]) });
@@ -296,11 +350,13 @@ export const useStore = create<State>((set, get) => {
     },
     deleteSelected: () => {
       const { project: p, selectedClipId } = get(); if (!selectedClipId) return;
+      if (lockedGuard(selectedClipId)) return;
       commit({ ...p, clips: p.clips.filter(c => c.id !== selectedClipId) });
       set({ selectedClipId: null });
     },
     duplicateSelected: () => {
       const { project: p, selectedClipId } = get();
+      if (lockedGuard(selectedClipId)) return;
       const clip = p.clips.find(c => c.id === selectedClipId); if (!clip) return;
       const copy: Clip = { ...clip, id: uid(), start: clip.start + clip.duration, keyframes: clip.keyframes.map(k => ({ ...k, id: uid() })) };
       commit({ ...p, clips: [...p.clips, copy] });
@@ -310,19 +366,66 @@ export const useStore = create<State>((set, get) => {
       const clip = get().project.clips.find(c => c.id === get().selectedClipId);
       if (clip) set({ clipboard: snapshot(clip as unknown as Project) as unknown as Clip, notice: `Copied "${clip.name}"` });
     },
+    cutSelected: () => {
+      const { selectedClipId } = get(); if (!selectedClipId) return;
+      if (lockedGuard(selectedClipId)) return;
+      get().copySelected();
+      get().deleteSelected();
+      set({ notice: 'Cut to clipboard — Ctrl+V pastes at the playhead.' });
+    },
     paste: () => {
       const { project: p, clipboard, playhead } = get(); if (!clipboard) return;
+      if (trackLockedGuard(clipboard.trackId)) return;
       const copy: Clip = { ...clipboard, id: uid(), start: playhead };
       commit({ ...p, clips: [...p.clips, copy] });
       set({ selectedClipId: copy.id });
     },
-    select: id => set({ selectedClipId: id }),
+    select: id => {
+      const clip = id ? get().project.clips.find(c => c.id === id) : undefined;
+      set({ selectedClipId: id, ...(clip ? { selectedTrackId: clip.trackId } : {}) });
+    },
+    selectTrack: id => set({ selectedTrackId: id }),
+    addTrack: kind => {
+      const p = get().project;
+      const base: Record<TrackKind, string> = { video: 'Video', character: 'Character', text: 'Text', audio: 'Audio', effect: 'Effects' };
+      let n = p.tracks.filter(t => t.kind === kind).length + 1;
+      let name = `${base[kind]} ${n}`;
+      while (p.tracks.some(t => t.name === name)) { n += 1; name = `${base[kind]} ${n}`; }
+      const track = { id: uid(), kind, name, locked: false, visible: true, muted: false };
+      // Insert right after the last track of the same kind (CapCut groups
+      // tracks by type); fall back to appending at the end.
+      const lastSameKind = p.tracks.map(t => t.kind).lastIndexOf(kind);
+      const tracks = lastSameKind >= 0
+        ? [...p.tracks.slice(0, lastSameKind + 1), track, ...p.tracks.slice(lastSameKind + 1)]
+        : [...p.tracks, track];
+      commit({ ...p, tracks });
+      set({ selectedTrackId: track.id, notice: `Added track "${name}".` });
+    },
+    beginHistory: () => {
+      // Drag-transaction support: pointer handlers mutate the project with
+      // commit=false for live feedback; calling this ONCE at pointer-down
+      // records the pre-drag snapshot so a single Ctrl+Z undoes the whole
+      // drag. (The old code "committed" on pointer-UP via a dummy
+      // setProjectSettings({}), which pushed the ALREADY-mutated project as
+      // the undo snapshot — undo after any drag was a silent no-op.)
+      history.push(snapshot(get().project));
+      set({ canUndo: history.canUndo, canRedo: history.canRedo });
+    },
     toggleTrack: (id, field) => {
       const p = get().project;
       commit({ ...p, tracks: p.tracks.map(t => t.id === id ? { ...t, [field]: !t[field] } : t) });
     },
     setPlayhead: t => set({ playhead: Math.max(0, t) }),
-    setPlaying: b => set({ playing: b }),
+    setPlaying: b => {
+      // Pressing Play with the playhead parked at the end used to stop
+      // instantly (the rAF loop saw t >= duration and paused). CapCut
+      // restarts from the beginning instead.
+      if (b) {
+        const dur = projectDuration(get().project);
+        if (dur > 0 && get().playhead >= dur - 1e-6) set({ playhead: 0 });
+      }
+      set({ playing: b });
+    },
     setZoom: px => set({ pxPerSec: Math.min(120, Math.max(6, px)) }),
     undo: () => {
       const prev = history.undo(snapshot(get().project));

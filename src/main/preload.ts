@@ -17,6 +17,16 @@ const api = {
   aiSaveSettings: (s: unknown, key?: string) => ipcRenderer.invoke('ai:save-settings', s, key),
   aiTest: () => ipcRenderer.invoke('ai:test-connection'),
   aiGeneratePlan: (idea: string, style: string) => ipcRenderer.invoke('ai:generate-plan', idea, style),
+  aiListModels: () => ipcRenderer.invoke('ai:list-models'),
+  aiChatStart: (requestId: string, payload: unknown) => ipcRenderer.invoke('ai:chat-start', requestId, payload),
+  aiChatStop: (requestId: string) => ipcRenderer.invoke('ai:chat-stop', requestId),
+  aiGetHistory: () => ipcRenderer.invoke('ai:get-history'),
+  aiClearHistory: () => ipcRenderer.invoke('ai:clear-history'),
+  onAiChatEvent: (cb: (p: unknown) => void) => {
+    const handler = (_e: unknown, p: unknown) => cb(p);
+    ipcRenderer.on('ai:chat-event', handler as never);
+    return () => ipcRenderer.removeListener('ai:chat-event', handler as never);
+  },
   exportStart: (project: unknown, opts: unknown) => ipcRenderer.invoke('export:start', project, opts),
   exportCancel: () => ipcRenderer.invoke('export:cancel'),
   exportPickOutput: (name: string, format?: string) => ipcRenderer.invoke('export:pick-output', name, format),

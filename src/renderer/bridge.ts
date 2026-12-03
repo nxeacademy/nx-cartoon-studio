@@ -1,4 +1,11 @@
-import type { AiSettings, Asset, Project, RecentProject } from '@shared/types';
+import type { AiHistoryEntry, AiSettings, AiTokenUsage, Asset, Project, RecentProject } from '@shared/types';
+import {
+  appendHistory, fetchWithPolicy, makeHistoryEntry, normalizeAiSettings,
+  parseModelsList, resolveTaskConfig, runChatCompletion, type AiTaskId,
+} from '@shared/ai';
+
+export interface AiChatResult { ok: boolean; message?: string; text?: string; usage?: AiTokenUsage; stopped?: boolean }
+export interface AiChatHandle { promise: Promise<AiChatResult>; stop(): void }
 
 // Bridge to Electron preload API. When running in a plain browser (Vite preview
 // for QA screenshots), a web shim is used: project save/open use download +
@@ -20,6 +27,10 @@ export interface NxBridge {
   aiSaveSettings(s: Partial<AiSettings>, key?: string): Promise<AiSettings>;
   aiTest(): Promise<{ ok: boolean; message: string; at: string }>;
   aiGeneratePlan(idea: string, style: string): Promise<{ ok: boolean; message?: string; plan?: { title: string; scenes: { name: string; durationSec: number; dialogue: string; description: string }[] } }>;
+  aiListModels(): Promise<{ ok: boolean; message?: string; models?: string[]; at: string }>;
+  aiChatStream(req: { task: AiTaskId; prompt: string }, onDelta: (d: string) => void): AiChatHandle;
+  aiGetHistory(): Promise<AiHistoryEntry[]>;
+  aiClearHistory(): Promise<AiHistoryEntry[]>;
   exportPickOutput(name: string, format?: string): Promise<{ ok: boolean; path?: string }>;
   exportStart(p: Project, opts: unknown): Promise<{ ok: boolean; message: string; outputPath?: string; probe?: unknown }>;
   exportCancel(): Promise<{ ok: boolean; message?: string }>;
@@ -30,7 +41,20 @@ export interface NxBridge {
 
 declare global { interface Window { nx?: Record<string, (...args: never[]) => Promise<unknown>> } }
 
-const LS_RECENT = 'nx-recent'; const LS_AI = 'nx-ai-settings';
+const LS_RECENT = 'nx-recent'; const LS_AI = 'nx-ai-settings'; const LS_HISTORY = 'nx-ai-history';
+
+const WEB_AI_DEFAULTS: AiSettings = {
+  baseUrl: 'https://integrate.api.nvidia.com/v1', model: 'nvidia/nemotron-3-ultra-550b-a55b', hasKey: false,
+  toggles: { autoScript: true, autoCharacters: true, autoScenes: true, autoAnimation: false, autoEdit: true },
+  lastTest: null, timeoutMs: 30000, retries: 2,
+};
+
+function webHistory(): AiHistoryEntry[] {
+  try { const l = JSON.parse(localStorage.getItem(LS_HISTORY) || '[]'); return Array.isArray(l) ? l : []; } catch { return []; }
+}
+function webRecordHistory(partial: Parameters<typeof makeHistoryEntry>[0]) {
+  try { localStorage.setItem(LS_HISTORY, JSON.stringify(appendHistory(webHistory(), makeHistoryEntry(partial)))); } catch { /* ignore */ }
+}
 
 function webBridge(): NxBridge {
   const listeners = new Set<(p: { percent: number; stage: string }) => void>();
@@ -100,25 +124,76 @@ function webBridge(): NxBridge {
     async fileUrl(p) { return p; },
     async aiGetSettings() {
       const s = JSON.parse(localStorage.getItem(LS_AI) || 'null') as AiSettings | null;
-      return s || { baseUrl: 'https://integrate.api.nvidia.com/v1', model: 'nvidia/nemotron-3-ultra-550b-a55b', hasKey: !!sessionStorage.getItem('nx-key'), toggles: { autoScript: true, autoCharacters: true, autoScenes: true, autoAnimation: false, autoEdit: true }, lastTest: null, timeoutMs: 30000, retries: 2 };
+      const normalized = normalizeAiSettings(s, WEB_AI_DEFAULTS);
+      normalized.hasKey = !!sessionStorage.getItem('nx-key');
+      return normalized;
     },
     async aiSaveSettings(s, key) {
       const cur = await this.aiGetSettings();
-      const next = { ...cur, ...s };
+      const next = normalizeAiSettings({ ...cur, ...s }, WEB_AI_DEFAULTS);
+      if (typeof key === 'string') { if (key) sessionStorage.setItem('nx-key', key); else sessionStorage.removeItem('nx-key'); }
+      next.hasKey = !!sessionStorage.getItem('nx-key');
       localStorage.setItem(LS_AI, JSON.stringify(next));
-      if (typeof key === 'string') { if (key) sessionStorage.setItem('nx-key', key); else sessionStorage.removeItem('nx-key'); next.hasKey = !!key; }
       return next;
     },
     async aiTest() {
       const s = await this.aiGetSettings(); const key = sessionStorage.getItem('nx-key');
-      if (!key) return { ok: false, message: 'No API key saved. Enter a key first.', at: new Date().toISOString() };
+      const started = Date.now();
+      if (!key) { webRecordHistory({ task: 'connection', model: s.model, promptSummary: 'Connection test (GET /models)', status: 'error', latencyMs: 0, error: 'No API key saved' }); return { ok: false, message: 'No API key saved. Enter a key first.', at: new Date().toISOString() }; }
       try {
-        const res = await fetch(`${s.baseUrl.replace(/\/$/, '')}/models`, { headers: { Authorization: `Bearer ${key}` } });
-        if (!res.ok) return { ok: false, message: `HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`, at: new Date().toISOString() };
+        const res = await fetchWithPolicy(`${s.baseUrl.replace(/\/$/, '')}/models`, { headers: { Authorization: `Bearer ${key}` } }, { timeoutMs: s.timeoutMs, retries: s.retries });
         const j = await res.json() as { data?: unknown[] };
+        webRecordHistory({ task: 'connection', model: s.model, promptSummary: 'Connection test (GET /models)', status: 'ok', latencyMs: Date.now() - started });
         return { ok: true, message: `Connected — ${Array.isArray(j.data) ? j.data.length : 0} models available.`, at: new Date().toISOString() };
-      } catch (e) { return { ok: false, message: `Request failed (browser preview may be blocked by CORS; use the desktop app): ${(e as Error).message}`, at: new Date().toISOString() }; }
+      } catch (e) {
+        webRecordHistory({ task: 'connection', model: s.model, promptSummary: 'Connection test (GET /models)', status: 'error', latencyMs: Date.now() - started, error: (e as Error).message });
+        return { ok: false, message: `Request failed (browser preview may be blocked by CORS; use the desktop app): ${(e as Error).message}`, at: new Date().toISOString() };
+      }
     },
+    async aiListModels() {
+      const s = await this.aiGetSettings(); const key = sessionStorage.getItem('nx-key');
+      const at = new Date().toISOString();
+      if (!key) return { ok: false, message: 'No API key saved. Enter a key in NVIDIA Settings first.', at };
+      const started = Date.now();
+      try {
+        const res = await fetchWithPolicy(`${s.baseUrl.replace(/\/$/, '')}/models`, { headers: { Authorization: `Bearer ${key}` } }, { timeoutMs: s.timeoutMs, retries: s.retries });
+        const models = parseModelsList(await res.json());
+        webRecordHistory({ task: 'models', model: '', promptSummary: `Model discovery (GET /models) — ${models.length} models`, status: 'ok', latencyMs: Date.now() - started });
+        return { ok: true, models, at };
+      } catch (e) {
+        webRecordHistory({ task: 'models', model: '', promptSummary: 'Model discovery (GET /models)', status: 'error', latencyMs: Date.now() - started, error: (e as Error).message });
+        return { ok: false, message: (e as Error).message, at };
+      }
+    },
+    aiChatStream(req, onDelta) {
+      const ctrl = new AbortController();
+      const promise = (async (): Promise<AiChatResult> => {
+        const s = await this.aiGetSettings(); const key = sessionStorage.getItem('nx-key');
+        const cfg = resolveTaskConfig(s, req.task);
+        if (!key) return { ok: false, message: 'NVIDIA AI is not configured. Add an API key in NVIDIA Settings first.' };
+        const started = Date.now();
+        try {
+          const out = await runChatCompletion({
+            baseUrl: s.baseUrl, apiKey: key, config: cfg,
+            messages: [
+              { role: 'system', content: 'You are the built-in AI assistant of NX Cartoon Studio, a 2D cartoon production app. Answer helpfully and concisely.' },
+              { role: 'user', content: req.prompt },
+            ],
+            timeoutMs: s.timeoutMs, retries: s.retries, signal: ctrl.signal, onDelta,
+          });
+          webRecordHistory({ task: req.task, model: cfg.model, promptSummary: req.prompt, status: 'ok', latencyMs: Date.now() - started, usage: out.usage });
+          return { ok: true, text: out.text, usage: out.usage };
+        } catch (e) {
+          const stopped = ctrl.signal.aborted;
+          const partial = (e as { partialText?: string }).partialText;
+          webRecordHistory({ task: req.task, model: cfg.model, promptSummary: req.prompt, status: 'error', latencyMs: Date.now() - started, error: stopped ? 'Stopped by user.' : (e as Error).message });
+          return { ok: false, stopped, message: stopped ? 'Stopped by user.' : (e as Error).message, text: partial || '' };
+        }
+      })();
+      return { promise, stop: () => ctrl.abort() };
+    },
+    async aiGetHistory() { return webHistory(); },
+    async aiClearHistory() { localStorage.removeItem(LS_HISTORY); return []; },
     async aiGeneratePlan() { return { ok: false, message: 'AI plan generation runs in the desktop app (key is stored securely there). In browser preview, use Test Connection only.' }; },
     async exportPickOutput() { return { ok: false }; },
     async exportStart() { return { ok: false, message: 'FFmpeg export requires the NX Cartoon Studio desktop app. The render pipeline is verified by the automated sample-export test (see README).' }; },
@@ -150,6 +225,29 @@ export function bridge(): NxBridge {
     aiSaveSettings: (s, k) => call('aiSaveSettings', s, k),
     aiTest: () => call('aiTest'),
     aiGeneratePlan: (i, s) => call('aiGeneratePlan', i, s),
+    aiListModels: () => call('aiListModels'),
+    aiChatStream: (req, onDelta) => {
+      const requestId = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      let stopped = false;
+      const promise = new Promise<AiChatResult>(resolve => {
+        const subscribe = nx.onAiChatEvent as unknown as (c: (p: Record<string, unknown>) => void) => () => void;
+        const unsub = subscribe(ev => {
+          if (!ev || ev.requestId !== requestId) return;
+          if (ev.type === 'delta') { onDelta(String(ev.delta || '')); return; }
+          if (ev.type === 'error') { unsub(); resolve({ ok: false, message: String(ev.message || 'Request failed') }); return; }
+          if (ev.type === 'done') {
+            unsub();
+            resolve(ev.ok
+              ? { ok: true, text: String(ev.text || ''), usage: ev.usage as AiTokenUsage | undefined }
+              : { ok: false, stopped: !!ev.stopped || stopped, message: String(ev.message || 'Request failed'), text: String(ev.text || '') });
+          }
+        });
+        call('aiChatStart', requestId, req).catch(err => { unsub(); resolve({ ok: false, message: (err as Error).message }); });
+      });
+      return { promise, stop: () => { stopped = true; void call('aiChatStop', requestId).catch(() => undefined); } };
+    },
+    aiGetHistory: () => call('aiGetHistory'),
+    aiClearHistory: () => call('aiClearHistory'),
     exportPickOutput: (n, f) => call('exportPickOutput', n, f),
     exportStart: (p, o) => call('exportStart', p, o),
     exportCancel: () => call('exportCancel'),

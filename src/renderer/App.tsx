@@ -10,7 +10,9 @@ import {
 import { useStore, type PanelId } from './store';
 import CharacterStudio from './CharacterStudio';
 import FloatingPanel, { type PanelVariant } from './FloatingPanel';
-import { bridge } from './bridge';
+import { bridge, type AiChatHandle } from './bridge';
+import { AI_TASKS, historyTotals, resolveTaskConfig, taskLabel, type AiTaskId } from '@shared/ai';
+import type { AiHistoryEntry, AiTaskConfig } from '@shared/types';
 import {
   ALL_PRESETS, AnimationPresetLibrary, LipSyncPanel, BlinkPanel, FrameStrip, RigEditor,
   bodyPoseTransform, clipKeyframeTimes, neighborKeyframeTimes, poseToClipKeyframes,
@@ -763,13 +765,37 @@ function PropertiesPanel() {
   );
 }
 
+type NvTab = 'settings' | 'models' | 'tasks' | 'chat' | 'history';
+
 function NvidiaPanel({ compact }: { compact?: boolean }) {
   const { setNotice } = useStore();
   const [ai, setAi] = useState<AiSettings | null>(null);
   const [key, setKey] = useState('');
   const [testing, setTesting] = useState(false);
-  const [nvTab, setNvTab] = useState<'settings' | 'models' | 'usage'>('settings');
+  const [nvTab, setNvTab] = useState<NvTab>('settings');
+  // Phase 6 — live model discovery state (results are ALWAYS the provider's
+  // real response; nothing here is a hard-coded list).
+  const [discovered, setDiscovered] = useState<{ models: string[]; at: string } | null>(null);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [modelSearch, setModelSearch] = useState('');
+  // Phase 6 — usage history.
+  const [history, setHistory] = useState<AiHistoryEntry[] | null>(null);
+  // Phase 6 — streaming chat.
+  const [chatTask, setChatTask] = useState<AiTaskId>('story');
+  const [chatPrompt, setChatPrompt] = useState('');
+  const [chatText, setChatText] = useState('');
+  const [chatStatus, setChatStatus] = useState<string | null>(null);
+  const [chatBusy, setChatBusy] = useState(false);
+  const chatHandleRef = useRef<AiChatHandle | null>(null);
+  // Draft strings for the numeric settings (avoid clobbering while typing).
+  const [timeoutDraft, setTimeoutDraft] = useState<string | null>(null);
+  const [retriesDraft, setRetriesDraft] = useState<string | null>(null);
+
   useEffect(() => { void bridge().aiGetSettings().then(setAi); }, []);
+  useEffect(() => { if (nvTab === 'history') void bridge().aiGetHistory().then(setHistory); }, [nvTab]);
+  useEffect(() => () => { chatHandleRef.current?.stop(); }, []);
+
   if (!ai) return <p className="text-nx-muted text-[12px]">Loading settings…</p>;
   const save = async (patch: Partial<AiSettings>, withKey?: string) => {
     const next = await bridge().aiSaveSettings(patch, withKey);
@@ -783,7 +809,38 @@ function NvidiaPanel({ compact }: { compact?: boolean }) {
     setTesting(false);
     setNotice(r.ok ? `NVIDIA test: ${r.message}` : `NVIDIA test failed: ${r.message}`);
   };
+  const discover = async () => {
+    setDiscovering(true); setDiscoverError(null);
+    const r = await bridge().aiListModels();
+    setDiscovering(false);
+    if (r.ok && r.models) { setDiscovered({ models: r.models, at: r.at }); setNotice(`Model discovery: ${r.models.length} models returned by the provider.`); }
+    else setDiscoverError(r.message || 'Model discovery failed.');
+  };
+  const setTaskCfg = (id: AiTaskId, patch: Partial<AiTaskConfig>) => {
+    const cur = resolveTaskConfig(ai, id);
+    setAi({ ...ai, tasks: { ...(ai.tasks || {}), [id]: { ...cur, ...patch } } });
+  };
+  const saveTasks = () => { if (ai.tasks) void save({ tasks: ai.tasks }); };
+  const assignModelToTask = (model: string, id: AiTaskId) => {
+    const cur = resolveTaskConfig(ai, id);
+    void save({ tasks: { ...(ai.tasks || {}), [id]: { ...cur, model } } });
+    setNotice(`"${model}" assigned to ${taskLabel(id)}.`);
+  };
+  const sendChat = () => {
+    if (!chatPrompt.trim() || chatBusy) return;
+    setChatText(''); setChatStatus('Streaming…'); setChatBusy(true);
+    const handle = bridge().aiChatStream({ task: chatTask, prompt: chatPrompt }, d => setChatText(t => t + d));
+    chatHandleRef.current = handle;
+    void handle.promise.then(r => {
+      setChatBusy(false); chatHandleRef.current = null;
+      if (r.ok) setChatStatus(`Done${r.usage?.totalTokens ? ` — ${r.usage.totalTokens} tokens used` : ''}. Recorded in History.`);
+      else if (r.stopped) setChatStatus('Stopped — the partial response above is kept. Recorded in History.');
+      else setChatStatus(`Error: ${r.message || 'Request failed'}`);
+    });
+  };
   const status = !ai.hasKey ? { label: 'No key saved', cls: 'bg-zinc-500' } : !ai.lastTest ? { label: 'Not tested', cls: 'bg-yellow-500' } : ai.lastTest.ok ? { label: 'Connected', cls: 'bg-green-500' } : { label: 'Test failed', cls: 'bg-red-500' };
+  const shownModels = discovered ? discovered.models.filter(m => m.toLowerCase().includes(modelSearch.toLowerCase())) : [];
+  const totals = history ? historyTotals(history) : null;
   return (
     <div className={`flex flex-col ${compact ? 'gap-[7px]' : 'gap-2.5'}`}>
       <div className="flex items-center justify-between">
@@ -791,12 +848,117 @@ function NvidiaPanel({ compact }: { compact?: boolean }) {
         <span className={`flex items-center gap-1.5 text-[10.5px] font-semibold px-2 py-[3px] rounded-full ${ai.lastTest?.ok ? 'bg-green-500 text-white' : 'bg-nx-panel3 text-nx-muted'}`}>{ai.lastTest?.ok && <Check size={11} />}{status.label}</span>
       </div>
       <div className="flex gap-1 bg-nx-panel2 rounded-[9px] p-1">
-        {([['settings', 'AI Settings'], ['models', 'Models'], ['usage', 'Usage']] as const).map(([k, l]) => (
+        {([['settings', 'AI Settings'], ['models', 'Models'], ['tasks', 'AI Tasks'], ['chat', 'Chat'], ['history', 'History']] as [NvTab, string][]).map(([k, l]) => (
           <button key={k} onClick={() => setNvTab(k)} className={`flex-1 py-1.5 rounded-[7px] text-[11.5px] ${nvTab === k ? 'text-white font-semibold' : 'text-nx-muted hover:text-white'}`} style={nvTab === k ? { background: 'linear-gradient(135deg,#7C3AED,#5B21B6)' } : undefined}>{l}</button>
         ))}
       </div>
-      {nvTab === 'models' && <p className="text-[11.5px] text-nx-muted leading-relaxed">Current model: <b className="text-white">{ai.model}</b>. Model capabilities come from the provider — text models generate text plans only. Edit the model name under AI Settings.</p>}
-      {nvTab === 'usage' && <p className="text-[11.5px] text-nx-muted leading-relaxed">{ai.lastTest ? `Last connection test: ${ai.lastTest.ok ? 'succeeded' : 'failed'} — ${ai.lastTest.message} (${new Date(ai.lastTest.at).toLocaleString()})` : 'No API requests yet in this profile. Usage appears here after a connection test or a generation run.'}</p>}
+      {nvTab === 'models' && (<>
+        <p className="text-[11.5px] text-nx-muted leading-relaxed">Default model: <b className="text-white">{ai.model}</b>. Model capabilities come from the provider — text models generate text plans only.</p>
+        <button onClick={discover} disabled={discovering} className="nx-btn-primary w-full py-[7px] rounded-lg text-white text-[13px] font-semibold flex items-center justify-center gap-1.5">
+          <Search size={14} />{discovering ? 'Fetching live model list…' : 'Browse live models'}
+        </button>
+        {!ai.hasKey && <p className="text-[11.5px] text-yellow-300 leading-relaxed">No API key saved — discovery is blocked until a key is added under AI Settings. Nothing is listed here until the provider itself answers.</p>}
+        {discoverError && <p className="text-[11.5px] text-red-300 leading-relaxed">Discovery failed: {discoverError}</p>}
+        {discovered && (<>
+          <p className="text-[11.5px] text-nx-muted">{discovered.models.length} models returned by the provider · fetched {new Date(discovered.at).toLocaleString()}</p>
+          <input value={modelSearch} onChange={e => setModelSearch(e.target.value)} placeholder="Filter models…" className="nx-field rounded-lg px-2.5 py-[6px] text-[12px] w-full" />
+          <div className="flex flex-col gap-1 max-h-[300px] overflow-y-auto pr-0.5" data-testid="model-discovery-list">
+            {shownModels.map(m => (
+              <div key={m} className="flex items-center gap-1.5 bg-nx-panel2 border border-nx-border rounded-lg px-2 py-1.5">
+                <span className="flex-1 text-[11.5px] truncate" title={m}>{m}</span>
+                <button onClick={() => save({ model: m })} className="px-2 py-1 rounded bg-nx-primary text-white text-[10.5px] shrink-0">Set default</button>
+                <select aria-label={`Assign ${m} to a task`} value="" onChange={e => { if (e.target.value) assignModelToTask(m, e.target.value as AiTaskId); }} className="nx-field rounded px-1 py-1 text-[10.5px] w-[104px] shrink-0">
+                  <option value="">Assign to task…</option>
+                  {AI_TASKS.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+                </select>
+              </div>
+            ))}
+            {shownModels.length === 0 && <p className="text-[11.5px] text-nx-muted">No models match the filter.</p>}
+          </div>
+        </>)}
+        <p className="text-[10.5px] text-nx-muted leading-relaxed">The quick picks under AI Settings are labelled suggestions verified earlier — this list is fetched live from the provider every time you browse.</p>
+      </>)}
+      {nvTab === 'tasks' && (<>
+        <p className="text-[11.5px] text-nx-muted leading-relaxed">Each studio task can run on its own model. Generation features read these settings — AI Auto Edit / AI Director use the <b className="text-white">Auto Editing</b> config. Changes save when a field loses focus.</p>
+        <div className="flex flex-col gap-2 max-h-[430px] overflow-y-auto pr-0.5" data-testid="ai-tasks-list">
+          {AI_TASKS.map(t => {
+            const cfg = resolveTaskConfig(ai, t.id);
+            return (
+              <div key={t.id} className="bg-nx-panel2 border border-nx-border rounded-lg p-2.5 flex flex-col gap-1.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-[12px] font-semibold">{t.label}</span>
+                  <span className="text-[10px] text-nx-muted text-right">{t.hint}</span>
+                </div>
+                <input aria-label={`${t.label} model`} value={cfg.model} onChange={e => setTaskCfg(t.id, { model: e.target.value })} onBlur={saveTasks} list="nx-model-all" className="nx-field rounded-md px-2 py-[5px] text-[12px] w-full" />
+                <div className="flex gap-2">
+                  <label className="flex-1 text-[10.5px] text-nx-muted">Temperature
+                    <input aria-label={`${t.label} temperature`} type="number" min={0} max={2} step={0.05} value={cfg.temperature} onChange={e => setTaskCfg(t.id, { temperature: parseFloat(e.target.value) || 0 })} onBlur={saveTasks} className="nx-field rounded-md px-2 py-[4px] text-[12px] w-full mt-0.5" /></label>
+                  <label className="flex-1 text-[10.5px] text-nx-muted">Max tokens
+                    <input aria-label={`${t.label} max tokens`} type="number" min={64} max={32768} step={64} value={cfg.maxTokens} onChange={e => setTaskCfg(t.id, { maxTokens: parseInt(e.target.value) || 64 })} onBlur={saveTasks} className="nx-field rounded-md px-2 py-[4px] text-[12px] w-full mt-0.5" /></label>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <datalist id="nx-model-all">
+          {discovered?.models.map(m => <option key={m} value={m} />)}
+          <option value="nvidia/nemotron-3-ultra-550b-a55b">Best quality (default)</option>
+          <option value="z-ai/glm-5.3-flash">Fast + high quality</option>
+          <option value="nvidia/nemotron-3.5-lightning-30b-a3b">Fastest replies</option>
+          <option value="nvidia/nemotron-3.5-bolt-e4b">Fast + most reliable</option>
+          <option value="moonshotai/kimi-k3.1-pro">Long context + structured output</option>
+        </datalist>
+      </>)}
+      {nvTab === 'chat' && (<>
+        <p className="text-[11.5px] text-nx-muted leading-relaxed">Send a prompt on any task's configured model — the reply <b className="text-white">streams in live</b>. Every run is recorded under History.</p>
+        <label className="text-[12px] text-nx-muted">Task (uses its model from AI Tasks)</label>
+        <select aria-label="Chat task" value={chatTask} onChange={e => setChatTask(e.target.value as AiTaskId)} className="nx-field rounded-lg px-2.5 py-[7px] text-[12.5px] w-full">
+          {AI_TASKS.map(t => <option key={t.id} value={t.id}>{t.label} — {resolveTaskConfig(ai, t.id).model}</option>)}
+        </select>
+        <textarea aria-label="Chat prompt" value={chatPrompt} onChange={e => setChatPrompt(e.target.value)} rows={3} placeholder="e.g. Give me a one-line story idea about a brave little rickshaw-puller in Dhaka." className="nx-field rounded-lg p-2 text-[12.5px] resize-none w-full" />
+        <div className="flex gap-2">
+          <button onClick={sendChat} disabled={chatBusy || !chatPrompt.trim()} className="nx-btn-primary flex-1 py-[7px] rounded-lg text-white text-[13px] font-semibold flex items-center justify-center gap-1.5"><Sparkles size={14} />{chatBusy ? 'Streaming…' : 'Send (streaming)'}</button>
+          {chatBusy && <button onClick={() => chatHandleRef.current?.stop()} className="px-3 py-[7px] rounded-lg bg-red-600 text-white text-[13px] font-semibold">Stop</button>}
+        </div>
+        {!ai.hasKey && <p className="text-[11.5px] text-yellow-300 leading-relaxed">No API key saved — add one under AI Settings first; the request will be blocked, not faked.</p>}
+        {(chatText || chatStatus) && (
+          <div className="rounded-lg border border-nx-border bg-nx-panel2 p-2.5" data-testid="chat-response">
+            {chatText && <p className="text-[12.5px] leading-relaxed whitespace-pre-wrap">{chatText}</p>}
+            {chatStatus && <p className={`text-[11px] mt-1 ${chatStatus.startsWith('Error') ? 'text-red-300' : 'text-nx-muted'}`}>{chatStatus}</p>}
+          </div>
+        )}
+      </>)}
+      {nvTab === 'history' && (<>
+        {totals && (
+          <div className="flex gap-2" data-testid="history-totals">
+            <span className="flex-1 bg-nx-panel2 border border-nx-border rounded-lg px-2 py-1.5 text-center text-[11px]"><b className="text-white text-[14px] block">{totals.requests}</b>requests</span>
+            <span className="flex-1 bg-nx-panel2 border border-nx-border rounded-lg px-2 py-1.5 text-center text-[11px]"><b className="text-white text-[14px] block">{totals.failures}</b>failures</span>
+            <span className="flex-1 bg-nx-panel2 border border-nx-border rounded-lg px-2 py-1.5 text-center text-[11px]"><b className="text-white text-[14px] block">{totals.totalTokens}</b>tokens</span>
+          </div>
+        )}
+        <p className="text-[11.5px] text-nx-muted leading-relaxed">{ai.lastTest ? `Last connection test: ${ai.lastTest.ok ? 'succeeded' : 'failed'} — ${ai.lastTest.message} (${new Date(ai.lastTest.at).toLocaleString()})` : 'No connection test yet in this profile.'}</p>
+        <div className="flex flex-col gap-1.5 max-h-[380px] overflow-y-auto pr-0.5" data-testid="history-list">
+          {history === null && <p className="text-[11.5px] text-nx-muted">Loading history…</p>}
+          {history !== null && history.length === 0 && <p className="text-[11.5px] text-nx-muted">No API requests recorded yet. Connection tests, model discovery, plan generation and chat runs will appear here.</p>}
+          {history?.map(en => (
+            <div key={en.id} className="bg-nx-panel2 border border-nx-border rounded-lg px-2.5 py-2 text-[11.5px]">
+              <div className="flex items-center gap-1.5">
+                <span className={`w-2 h-2 rounded-full shrink-0 ${en.status === 'ok' ? 'bg-green-500' : 'bg-red-500'}`} />
+                <span className="font-semibold">{taskLabel(en.task)}</span>
+                <span className="text-nx-muted truncate">{en.model || '—'}</span>
+                <span className="ml-auto text-nx-muted shrink-0">{new Date(en.at).toLocaleTimeString()}</span>
+              </div>
+              <p className="text-nx-muted mt-0.5 truncate" title={en.promptSummary}>{en.promptSummary || '(no prompt)'}</p>
+              <p className="text-nx-muted">{Math.round(en.latencyMs)}ms{en.usage?.totalTokens ? ` · ${en.usage.totalTokens} tokens` : ''}</p>
+              {en.error && <p className="text-red-300 mt-0.5">{en.error}</p>}
+            </div>
+          ))}
+        </div>
+        {history && history.length > 0 && (
+          <button onClick={async () => { setHistory(await bridge().aiClearHistory()); setNotice('AI request history cleared.'); }} className="text-[12px] text-red-300 underline text-left flex items-center gap-1"><Trash2 size={12} /> Clear history</button>
+        )}
+        <p className="text-[10.5px] text-nx-muted leading-relaxed">Stored locally on this machine only. Prompts are kept as short summaries; the API key is never logged.</p>
+      </>)}
       {nvTab === 'settings' && (<>
       <label className="text-[12px] text-nx-muted">API Key: {ai.hasKey && <span className="text-green-400">(saved securely)</span>}</label>
       <input type="password" value={key} onChange={e => setKey(e.target.value)} placeholder={ai.hasKey ? '•••••••• (enter to replace)' : 'nvapi-…'} className="nx-field rounded-lg px-2.5 py-[7px] text-[12.5px] w-full" autoComplete="off" />
@@ -823,6 +985,19 @@ function NvidiaPanel({ compact }: { compact?: boolean }) {
       <p className="text-[10.5px] text-nx-muted leading-relaxed -mt-1">Quick picks verified live on NVIDIA's API (Dec 2026) and labelled by measured probe speed/reliability. Any custom model id can still be typed in.</p>
       <label className="text-[12px] text-nx-muted">Base URL</label>
       <input value={ai.baseUrl} onChange={e => setAi({ ...ai, baseUrl: e.target.value })} onBlur={() => save({ baseUrl: ai.baseUrl })} className="nx-field rounded-lg px-2.5 py-[7px] text-[12px] w-full" />
+      <div className="flex gap-2">
+        <label className="flex-1 text-[12px] text-nx-muted">Request timeout (seconds)
+          <input type="number" min={1} max={600} value={timeoutDraft ?? String(Math.round(ai.timeoutMs / 1000))}
+            onChange={e => setTimeoutDraft(e.target.value)}
+            onBlur={() => { const sec = Math.min(600, Math.max(1, parseInt(timeoutDraft ?? '', 10) || Math.round(ai.timeoutMs / 1000))); setTimeoutDraft(null); if (sec * 1000 !== ai.timeoutMs) void save({ timeoutMs: sec * 1000 }); }}
+            className="nx-field rounded-lg px-2.5 py-[7px] text-[12.5px] w-full mt-1" /></label>
+        <label className="flex-1 text-[12px] text-nx-muted">Retries (transient failures)
+          <input type="number" min={0} max={10} value={retriesDraft ?? String(ai.retries)}
+            onChange={e => setRetriesDraft(e.target.value)}
+            onBlur={() => { const n = Math.min(10, Math.max(0, parseInt(retriesDraft ?? '', 10) || 0)); setRetriesDraft(null); if (n !== ai.retries) void save({ retries: n }); }}
+            className="nx-field rounded-lg px-2.5 py-[7px] text-[12.5px] w-full mt-1" /></label>
+      </div>
+      <p className="text-[10.5px] text-nx-muted leading-relaxed -mt-1">Retries apply to rate limits (429), provider errors (5xx) and network failures — honouring Retry-After. Auth errors (401) are never retried.</p>
       </>)}
       <div className="font-semibold text-[12.5px] mt-0.5">AI Features</div>
       <div className={compact ? 'grid grid-cols-2 gap-x-2 gap-y-[5px]' : 'flex flex-col gap-2.5'}>
@@ -834,7 +1009,7 @@ function NvidiaPanel({ compact }: { compact?: boolean }) {
           </label>
         ))}
       </div>
-      {!compact && <p className="text-[11px] text-nx-muted leading-relaxed">Cloud API only — no NVIDIA GPU, CUDA or local model is required. Text models generate text plans only; image/voice/video generation needs a configured provider (Phase 6/8).</p>}
+      {!compact && <p className="text-[11px] text-nx-muted leading-relaxed">Cloud API only — no NVIDIA GPU, CUDA or local model is required. Text models generate text plans only; image/voice/video generation needs a configured provider (a later provider phase).</p>}
       {!compact && (key || ai.hasKey) && <button onClick={async () => { await save({}, ''); setKey(''); }} className="text-[12px] text-red-300 underline text-left">Remove saved API key</button>}
     </div>
   );

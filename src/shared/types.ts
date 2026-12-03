@@ -116,10 +116,48 @@ export interface RecentProject { id: string; name: string; filePath: string; upd
 
 export interface ProbeResult { duration: number; width: number; height: number; hasAudio: boolean; hasVideo: boolean; format: string; }
 
+/** Per-task AI configuration (Phase 6): every generation task in the studio
+ * (story, script, storyboard, …) can run on its own model with its own
+ * sampling parameters. Stored inside AiSettings.tasks. */
+export interface AiTaskConfig {
+  model: string;
+  temperature: number;
+  maxTokens: number;
+}
+
 export interface AiSettings {
   baseUrl: string; model: string; hasKey: boolean;
   toggles: Record<string, boolean>; lastTest: { ok: boolean; message: string; at: string } | null;
   timeoutMs: number; retries: number;
+  /** Phase 6: per-task model configs, keyed by AiTaskId (src/shared/ai.ts).
+   * Optional in the type so pre-Phase-6 settings files still parse;
+   * normalizeAiSettings() fills it in (migration) on every load. */
+  tasks?: Record<string, AiTaskConfig>;
+}
+
+/** Token usage as reported by the provider (fields optional — not every
+ * model/endpoint returns all of them). */
+export interface AiTokenUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+}
+
+/** One recorded AI request (Phase 6 usage history). Stored locally only
+ * (userData/ai-history.json in the desktop app, localStorage in the web
+ * shim). NEVER contains the API key; the prompt is a short summary only. */
+export interface AiHistoryEntry {
+  id: string;
+  /** ISO timestamp. */
+  at: string;
+  /** AiTaskId, or 'connection' (test), 'models' (discovery). */
+  task: string;
+  model: string;
+  promptSummary: string;
+  status: 'ok' | 'error';
+  latencyMs: number;
+  usage?: AiTokenUsage;
+  error?: string;
 }
 
 export interface ExportOptions {

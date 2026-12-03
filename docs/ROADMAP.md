@@ -151,9 +151,61 @@ its 138 tests are folded into the root `npm test` (154 total, all passing).
       driven QA (qa5.js) all-pass with 0 console errors, 4 screenshots
       reviewed — two consecutive clean cycles on the final tree.
 
-## Phase 6 — NVIDIA AI (full) 🔶 partial
-Done: key management, model/base-URL config, connection test, scene-plan generation.
-Todo: per-task model configs, usage/token history, streaming, model discovery UI.
+## Phase 6 — NVIDIA AI (full) ✅ (v0.6.0, 2026-12-03)
+- [x] **Shared AI core** (`src/shared/ai.ts`, used identically by the Electron
+      main process and the web bridge shim): task registry, settings
+      migration, discovery parsing, timeout/retry policy, SSE parser, chat
+      runner, history model — all unit-tested with mocked fetch (24 tests).
+- [x] **Live model discovery**: the NVIDIA panel's Models tab fetches
+      GET /v1/models with the saved key and lists EXACTLY the ids returned
+      (search/filter, count + fetch time), each with "Set default" and
+      "Assign to task". No key → blocked message; failure → the real error.
+      The quick-picks remain, labelled as earlier-verified suggestions.
+- [x] **Per-task model configs**: 10 tasks (Story, Script/Screenplay,
+      Storyboard, Character Design, Scene Design, Animation Direction,
+      Image Understanding, Dialogue, Translation, Auto Editing), each with
+      model + temperature + max tokens, in a dedicated AI Tasks tab.
+      Migration: a pre-Phase-6 settings file's global model becomes every
+      task's starting value; retired model ids migrate per-task too.
+      Call-site rewired: `ai:generate-plan` (AI Auto Edit / AI Director)
+      now runs on the Auto Editing task config, not the global model.
+- [x] **Streaming chat**: new Chat tab — pick a task, send a prompt, tokens
+      stream into the response view (SSE, stream_options.include_usage);
+      a Stop button aborts for real (AbortController + body-reader cancel —
+      see the bug note below). Endpoints that reject streaming (400/422)
+      fall back to a plain request; providers that ignore stream:true and
+      answer JSON are handled too.
+- [x] **Timeout + retry config**: timeout (seconds) and retry count are
+      editable in AI Settings and applied to every request. Policy: retry
+      429 / 5xx / network / timeout with Retry-After honoured and
+      exponential backoff; 4xx auth errors are NEVER retried.
+- [x] **Usage / request history**: every AI call (connection test, model
+      discovery, plan generation, chat) appends a local entry — time, task,
+      model, prompt SUMMARY (never the key, never the full prompt), status,
+      latency, token usage when returned, error text on failure. History
+      tab shows totals (requests / failures / tokens), the list, and a
+      clear-history button. Stored in userData/ai-history.json (desktop)
+      or localStorage (web shim), capped at 200 entries.
+- [x] **Real bug found by QA + fixed**: Stop didn't stop a live stream —
+      fetchWithPolicy's internal AbortController only covers the fetch up
+      to response headers, so after streaming began nothing cancelled the
+      body reader and tokens kept flowing. runChatCompletion now cancels
+      the reader on caller abort and surfaces the stop as an AbortError
+      carrying the partial text. Regression-tested (unit) and re-driven
+      live (QA harness).
+- [x] QA per the standing rule: QA runs against a LOCAL MOCK of the
+      NVIDIA API (real HTTP + timer-driven SSE from a node server in the
+      harness; the app's genuine fetch/SSE/history code path is what runs —
+      only the endpoint is local). Harness bugs found & fixed en route:
+      mock killed streams by listening to req 'close' (fires when the
+      request body is consumed, not on disconnect — res 'close' is the
+      real signal); fixed-timing stream raced the Stop click (mock now
+      streams open-ended tokens until disconnect, SHORT prompts get a
+      finite stream). Final state: 292/292 tests, TS build clean, qa6
+      all-pass (discovery, assign-to-task, 10 task configs, mid-stream
+      screenshot, Stop, completion + tokens, real 401 path, history
+      totals/entries), qa5 regression all-pass, export verifiers green,
+      4 new screenshots reviewed — two consecutive clean cycles.
 
 ## Phase 7 — Auto Edit (full) ⬜
 Scene-duration planning, asset auto-assignment, camera moves, music/SFX placement.
@@ -328,7 +380,8 @@ NVIDIA key storage + real connection test + scene-plan generation, animation
 engine (43 presets, blink, lip-sync), Character Studio (Ph.4 — profiles,
 turnaround, chroma-key cutout, versioning, characterId timeline clips),
 custom icon set, sample project, v0.3.0 Windows EXE release.
-In progress: NVIDIA full AI (per-task models, usage history, streaming),
-Auto Edit full pipeline. Not started: Documentary mode, advanced audio/effects,
+Done since: NVIDIA full AI (Phase 6 — live model discovery, per-task
+models, streaming chat, timeout/retry config, usage history).
+In progress: Auto Edit full pipeline. Not started: Documentary mode, advanced audio/effects,
 templates, optimization dashboard expansion (Ph.9), final release pass (Ph.10).
 Removed from scope: all 3D (Boss, 2026-12-03 — studio is 2D-only).

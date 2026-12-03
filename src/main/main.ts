@@ -6,13 +6,18 @@ import { spawn, ChildProcess } from 'node:child_process';
 import JSZip from 'jszip';
 import { ffmpegBin, ffprobeBin } from './ffmpegPath';
 import { buildExportArgs } from './exportGraph';
-import type { Project, Asset, AiSettings, ExportOptions } from '../shared/types';
+import type { Project, Asset, AiSettings, AiHistoryEntry, ExportOptions } from '../shared/types';
 import { pathToFileUrl } from '../shared/fileUrl';
+import {
+  appendHistory, fetchWithPolicy, makeHistoryEntry, normalizeAiSettings, parseModelsList,
+  resolveTaskConfig, runChatCompletion, summarizePrompt, type AiTaskId,
+} from '../shared/ai';
 
 // ---------- paths / storage ----------
 const userData = () => app.getPath('userData');
 const recentFile = () => path.join(userData(), 'recent-projects.json');
 const settingsFile = () => path.join(userData(), 'ai-settings.json');
+const historyFile = () => path.join(userData(), 'ai-history.json');
 const keyFile = () => path.join(userData(), 'nvidia-key.enc');
 const recoveryFile = () => path.join(userData(), 'recovery.json');
 
@@ -45,16 +50,30 @@ const defaultAi = (): AiSettings => ({
   lastTest: null, timeoutMs: 30000, retries: 2,
 });
 function loadAiSettings(): AiSettings {
-  const s = readJson<AiSettings>(settingsFile(), defaultAi());
-  // Retired / not-served model ids must never survive as a saved setting:
-  // 'nvidia/llama-3.3-nemotron-super-49b-v1' reached end of life (HTTP 410 from
-  // the provider, hit by Boss on v0.3.0), the old Nemotron-4 default is gone,
-  // and 'meta/llama-3.3-70b-instruct' is absent from NVIDIA's live /models
-  // catalog (verified 2026-12-03). Migrate any of them to the live default.
-  const RETIRED_MODELS = ['nvidia/llama-3.3-nemotron-super-49b-v1', 'nvidia/nemotron-4-340b-instruct', 'meta/llama-3.3-70b-instruct'];
-  if (RETIRED_MODELS.includes(s.model)) s.model = defaultAi().model;
+  // normalizeAiSettings (shared/ai.ts) performs the retired-model migration
+  // ('nvidia/llama-3.3-nemotron-super-49b-v1' reached end of life — HTTP 410,
+  // hit by Boss on v0.3.0; the old Nemotron-4 default is gone;
+  // 'meta/llama-3.3-70b-instruct' is absent from NVIDIA's live /models
+  // catalog, verified 2026-12-03) and the Phase-6 per-task migration: a
+  // settings file without `tasks` gets every task filled from the user's
+  // current global model.
+  const raw = readJson<AiSettings | null>(settingsFile(), null);
+  const s = normalizeAiSettings(raw, defaultAi());
   s.hasKey = fs.existsSync(keyFile());
   return s;
+}
+
+// ---------- AI usage history (Phase 6) ----------
+// Local-only log of every AI request (connection tests, model discovery,
+// plan generation, chat). Stores prompt SUMMARIES only — never the API key.
+function loadHistory(): AiHistoryEntry[] {
+  const list = readJson<AiHistoryEntry[]>(historyFile(), []);
+  return Array.isArray(list) ? list : [];
+}
+function recordHistory(partial: Parameters<typeof makeHistoryEntry>[0]) {
+  try {
+    writeJson(historyFile(), appendHistory(loadHistory(), makeHistoryEntry(partial)));
+  } catch { /* history must never break a request */ }
 }
 function getApiKey(): string | null {
   try {
@@ -285,53 +304,137 @@ app.whenReady().then(() => {
   ipcMain.handle('ai:get-settings', () => loadAiSettings());
   ipcMain.handle('ai:save-settings', (_e, s: Partial<AiSettings>, key?: string) => {
     const cur = loadAiSettings();
-    const next = { ...cur, ...s }; delete (next as Partial<AiSettings>).hasKey;
-    writeJson(settingsFile(), next);
+    const merged = normalizeAiSettings({ ...cur, ...s }, defaultAi());
+    const stored = { ...merged }; delete (stored as Partial<AiSettings>).hasKey;
+    writeJson(settingsFile(), stored);
     if (typeof key === 'string') setApiKey(key);
     return loadAiSettings();
   });
   ipcMain.handle('ai:test-connection', async () => {
     const s = loadAiSettings(); const key = getApiKey();
-    if (!key) { const r = { ok: false, message: 'No API key saved. Enter a key first.', at: new Date().toISOString() }; s.lastTest = r; writeJson(settingsFile(), { ...s }); return r; }
     const started = Date.now();
+    if (!key) {
+      const r = { ok: false, message: 'No API key saved. Enter a key first.', at: new Date().toISOString() };
+      s.lastTest = r; writeJson(settingsFile(), { ...s });
+      recordHistory({ task: 'connection', model: s.model, promptSummary: 'Connection test (GET /models)', status: 'error', latencyMs: 0, error: r.message });
+      return r;
+    }
     try {
-      const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), s.timeoutMs);
-      const res = await fetch(`${s.baseUrl.replace(/\/$/, '')}/models`, { headers: { Authorization: `Bearer ${key}` }, signal: ctrl.signal });
-      clearTimeout(t);
-      const ms = Date.now() - started;
-      if (!res.ok) { const body = (await res.text()).slice(0, 300); const r = { ok: false, message: `HTTP ${res.status}: ${body}`, at: new Date().toISOString() }; s.lastTest = r; writeJson(settingsFile(), s); return r; }
+      const res = await fetchWithPolicy(`${s.baseUrl.replace(/\/$/, '')}/models`, { headers: { Authorization: `Bearer ${key}` } }, { timeoutMs: s.timeoutMs, retries: s.retries });
       const json = await res.json() as { data?: unknown[] };
       const count = Array.isArray(json.data) ? json.data.length : 0;
+      const ms = Date.now() - started;
       const r = { ok: true, message: `Connected in ${ms}ms — ${count} models available.`, at: new Date().toISOString() };
-      s.lastTest = r; writeJson(settingsFile(), s); return r;
+      s.lastTest = r; writeJson(settingsFile(), s);
+      recordHistory({ task: 'connection', model: s.model, promptSummary: 'Connection test (GET /models)', status: 'ok', latencyMs: ms });
+      return r;
     } catch (e) {
       const r = { ok: false, message: `Request failed: ${(e as Error).message}`, at: new Date().toISOString() };
-      s.lastTest = r; writeJson(settingsFile(), s); return r;
+      s.lastTest = r; writeJson(settingsFile(), s);
+      recordHistory({ task: 'connection', model: s.model, promptSummary: 'Connection test (GET /models)', status: 'error', latencyMs: Date.now() - started, error: (e as Error).message });
+      return r;
+    }
+  });
+  // Phase 6: LIVE model discovery — returns exactly the ids the provider
+  // lists right now. No key → blocked message; failure → the real error.
+  ipcMain.handle('ai:list-models', async () => {
+    const s = loadAiSettings(); const key = getApiKey();
+    const at = new Date().toISOString();
+    if (!key) return { ok: false, message: 'No API key saved. Enter a key in NVIDIA Settings first.', at };
+    const started = Date.now();
+    try {
+      const res = await fetchWithPolicy(`${s.baseUrl.replace(/\/$/, '')}/models`, { headers: { Authorization: `Bearer ${key}` } }, { timeoutMs: s.timeoutMs, retries: s.retries });
+      const models = parseModelsList(await res.json());
+      recordHistory({ task: 'models', model: '', promptSummary: `Model discovery (GET /models) — ${models.length} models`, status: 'ok', latencyMs: Date.now() - started });
+      return { ok: true, models, at };
+    } catch (e) {
+      recordHistory({ task: 'models', model: '', promptSummary: 'Model discovery (GET /models)', status: 'error', latencyMs: Date.now() - started, error: (e as Error).message });
+      return { ok: false, message: (e as Error).message, at };
     }
   });
   ipcMain.handle('ai:generate-plan', async (_e, idea: string, style: string) => {
     const s = loadAiSettings(); const key = getApiKey();
     if (!key) return { ok: false, message: 'NVIDIA AI is not configured. Add an API key in NVIDIA Settings and test the connection first.' };
+    // Per-task config (Phase 6): the Auto Edit / AI Director plan call runs
+    // on the 'autoEdit' task's model/temperature/maxTokens, not the global one.
+    const cfg = resolveTaskConfig(s, 'autoEdit');
+    const started = Date.now();
+    const promptSummary = summarizePrompt(`Plan: ${idea} (${style})`);
     try {
-      const res = await fetch(`${s.baseUrl.replace(/\/$/, '')}/chat/completions`, {
+      const res = await fetchWithPolicy(`${s.baseUrl.replace(/\/$/, '')}/chat/completions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: s.model, temperature: 0.7,
+          model: cfg.model, temperature: cfg.temperature, max_tokens: cfg.maxTokens,
           messages: [
             { role: 'system', content: 'You are a cartoon production director. Reply with ONLY valid JSON: {"title":string,"scenes":[{"name":string,"durationSec":number,"dialogue":string,"description":string}]} with 3-6 scenes.' },
             { role: 'user', content: `Story idea: ${idea}\nStyle: ${style}` },
           ],
         }),
-      });
-      if (!res.ok) return { ok: false, message: `HTTP ${res.status}: ${(await res.text()).slice(0, 300)}` };
-      const json = await res.json() as { choices?: { message?: { content?: string } }[] };
+      }, { timeoutMs: s.timeoutMs, retries: s.retries });
+      const json = await res.json() as { choices?: { message?: { content?: string } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } };
       const content = json.choices?.[0]?.message?.content || '';
       const match = content.match(/\{[\s\S]*\}/);
-      if (!match) return { ok: false, message: 'Model did not return a JSON scene plan.' };
+      if (!match) {
+        recordHistory({ task: 'autoEdit', model: cfg.model, promptSummary, status: 'error', latencyMs: Date.now() - started, error: 'Model did not return a JSON scene plan.' });
+        return { ok: false, message: 'Model did not return a JSON scene plan.' };
+      }
+      const usage = json.usage ? { promptTokens: json.usage.prompt_tokens, completionTokens: json.usage.completion_tokens, totalTokens: json.usage.total_tokens } : undefined;
+      recordHistory({ task: 'autoEdit', model: cfg.model, promptSummary, status: 'ok', latencyMs: Date.now() - started, usage });
       return { ok: true, plan: JSON.parse(match[0]) };
-    } catch (e) { return { ok: false, message: `Request failed: ${(e as Error).message}` }; }
+    } catch (e) {
+      recordHistory({ task: 'autoEdit', model: cfg.model, promptSummary, status: 'error', latencyMs: Date.now() - started, error: (e as Error).message });
+      return { ok: false, message: `Request failed: ${(e as Error).message}` };
+    }
   });
+  // Phase 6: streaming chat. The invoke returns immediately; tokens flow to
+  // the renderer as 'ai:chat-event' messages keyed by requestId, and
+  // 'ai:chat-stop' aborts the in-flight request (real AbortController).
+  const chatControllers = new Map<string, AbortController>();
+  ipcMain.handle('ai:chat-stop', (_e, requestId: string) => {
+    const ctrl = chatControllers.get(requestId);
+    if (ctrl) { ctrl.abort(); chatControllers.delete(requestId); return { ok: true }; }
+    return { ok: false, message: 'No such chat request' };
+  });
+  ipcMain.handle('ai:chat-start', (e, requestId: string, payload: { task: AiTaskId; prompt: string }) => {
+    const send = (ev: Record<string, unknown>) => { try { if (!e.sender.isDestroyed()) e.sender.send('ai:chat-event', { requestId, ...ev }); } catch { /* window gone */ } };
+    void (async () => {
+      const s = loadAiSettings(); const key = getApiKey();
+      const task = payload?.task || 'story';
+      const cfg = resolveTaskConfig(s, task);
+      const prompt = String(payload?.prompt || '');
+      if (!key) { send({ type: 'error', message: 'NVIDIA AI is not configured. Add an API key in NVIDIA Settings first.' }); return; }
+      if (!prompt.trim()) { send({ type: 'error', message: 'Enter a prompt first.' }); return; }
+      const ctrl = new AbortController();
+      chatControllers.set(requestId, ctrl);
+      const started = Date.now();
+      try {
+        const out = await runChatCompletion({
+          baseUrl: s.baseUrl, apiKey: key, config: cfg,
+          messages: [
+            { role: 'system', content: 'You are the built-in AI assistant of NX Cartoon Studio, a 2D cartoon production app. Answer helpfully and concisely.' },
+            { role: 'user', content: prompt },
+          ],
+          timeoutMs: s.timeoutMs, retries: s.retries,
+          signal: ctrl.signal,
+          onDelta: d => send({ type: 'delta', delta: d }),
+        });
+        recordHistory({ task, model: cfg.model, promptSummary: prompt, status: 'ok', latencyMs: Date.now() - started, usage: out.usage });
+        send({ type: 'done', ok: true, text: out.text, usage: out.usage, streamed: out.streamed });
+      } catch (err) {
+        const stopped = ctrl.signal.aborted;
+        const partial = (err as { partialText?: string }).partialText;
+        const message = stopped ? 'Stopped by user.' : (err as Error).message;
+        recordHistory({ task, model: cfg.model, promptSummary: prompt, status: 'error', latencyMs: Date.now() - started, error: message });
+        send({ type: 'done', ok: false, stopped, message, text: partial || '' });
+      } finally {
+        chatControllers.delete(requestId);
+      }
+    })();
+    return { ok: true };
+  });
+  ipcMain.handle('ai:get-history', () => loadHistory());
+  ipcMain.handle('ai:clear-history', () => { writeJson(historyFile(), []); return []; });
 
   // ----- export IPC -----
   ipcMain.handle('export:pick-output', async (_e, name: string, format?: string) => {

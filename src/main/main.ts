@@ -6,6 +6,7 @@ import { spawn, ChildProcess } from 'node:child_process';
 import JSZip from 'jszip';
 import { ffmpegBin, ffprobeBin } from './ffmpegPath';
 import { buildExportArgs } from './exportGraph';
+import { describeSpawnError, spawnErrorDetail } from './spawnErrors';
 import type { Project, Asset, AiSettings, AiHistoryEntry, ExportOptions, TtsSettings } from '../shared/types';
 import { pathToFileUrl } from '../shared/fileUrl';
 import { generateSpeech, normalizeTtsSettings } from '../shared/tts';
@@ -33,12 +34,18 @@ function writeJson(file: string, data: unknown) {
 // Recent-projects index: JSON file store. See docs/ARCHITECTURE.md — node:sqlite
 // inside Electron's bundled Node is experimental across Electron 33 builds, so a
 // JSON index is the reliable cross-platform choice for this small dataset.
-type Recent = { id: string; name: string; filePath: string; updatedAt: string };
+type Recent = { id: string; name: string; filePath: string; updatedAt: string; durationSec?: number; thumbnailPath?: string | null };
 function loadRecent(): Recent[] { return readJson<Recent[]>(recentFile(), []); }
 function pushRecent(p: Project) {
   if (!p.filePath) return;
   const list = loadRecent().filter(r => r.filePath !== p.filePath);
-  list.unshift({ id: p.id, name: p.name, filePath: p.filePath, updatedAt: new Date().toISOString() });
+  // Phase 11: welcome cards need real data — project length + a thumbnail.
+  const durationSec = p.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0);
+  const isFile = (s?: string | null) => !!s && !s.startsWith('blob:') && !s.startsWith('data:') && fs.existsSync(s);
+  const img = p.assets.find(a => a.kind === 'image' && isFile(a.sourcePath));
+  const vid = p.assets.find(a => a.kind === 'video' && isFile(a.thumbnail));
+  const thumbnailPath = img ? img.sourcePath : vid ? vid.thumbnail : null;
+  list.unshift({ id: p.id, name: p.name, filePath: p.filePath, updatedAt: new Date().toISOString(), durationSec, thumbnailPath });
   writeJson(recentFile(), list.slice(0, 20));
 }
 
@@ -198,7 +205,7 @@ async function openProjectFrom(filePath: string): Promise<Project> {
 // ---------- export pipeline (graph builder lives in exportGraph.ts) ----------
 let currentExport: ChildProcess | null = null;
 
-async function runExport(win: { webContents: Electron.WebContents }, project: Project, opts: ExportOptions): Promise<{ ok: boolean; message: string; outputPath?: string; probe?: unknown }> {
+async function runExport(win: { webContents: Electron.WebContents }, project: Project, opts: ExportOptions): Promise<{ ok: boolean; message: string; outputPath?: string; probe?: unknown; log?: string }> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-export-'));
   // PNG image sequence: the user picks a base file name; frames land in a
   // sibling "<name>-frames" folder as frame-0001.png, frame-0002.png, …
@@ -224,7 +231,14 @@ async function runExport(win: { webContents: Electron.WebContents }, project: Pr
         win.webContents.send('export:progress', { percent: Math.min(99, Math.round((t / totalDur) * 100)), stage: 'Rendering', timeSec: t });
       }
     });
-    proc.on('error', e => { currentExport = null; resolve({ ok: false, message: `FFmpeg failed to start: ${e.message}` }); });
+    proc.on('error', e => {
+      currentExport = null;
+      // Phase 11 (F8): never show Boss a raw errno string ("spawn
+      // ENAMETOOLONG" was the entire v1.0.0 error message). The plain
+      // sentence is the message; the raw detail stays in the log tail.
+      console.error('export spawn error:', spawnErrorDetail(e as NodeJS.ErrnoException));
+      resolve({ ok: false, message: describeSpawnError(e as NodeJS.ErrnoException), log: spawnErrorDetail(e as NodeJS.ErrnoException) });
+    });
     proc.on('close', async code => {
       currentExport = null;
       built.cleanup.forEach(f => { try { fs.unlinkSync(f); } catch { /* noop */ } });
@@ -273,9 +287,14 @@ function createWindow() {
     },
   });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  mainWindow.webContents.on('will-navigate', (e, url) => {
+  const win = mainWindow;
+  win.webContents.on('will-navigate', (e, url) => {
+    // Phase 11: only the app's own page (and the dev server) may navigate
+    // to. v1.0.0 allowed ANY file:// URL, so a file dropped on an
+    // unhandled area could navigate the whole app window to that file.
     const dev = process.env.VITE_DEV_SERVER_URL;
-    if (!url.startsWith('file://') && url !== dev) e.preventDefault();
+    const appPage = win.webContents.getURL();
+    if (url !== dev && url !== appPage) e.preventDefault();
   });
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) void mainWindow.loadURL(devUrl);
@@ -310,6 +329,34 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('project:clear-recovery', () => { try { fs.unlinkSync(recoveryFile()); } catch { /* noop */ } return { ok: true }; });
   ipcMain.handle('recent:list', () => loadRecent());
+  // Phase 11: welcome-screen card actions — open by path, remove from the
+  // list, and a REAL rename (rewrites project.json inside the .nxcs zip).
+  ipcMain.handle('project:open-path', async (_e, filePath: string) => {
+    try {
+      if (!filePath || !fs.existsSync(filePath)) return { ok: false, message: 'That project file no longer exists on disk.' };
+      return { ok: true, project: await openProjectFrom(filePath) };
+    } catch (e) { return { ok: false, message: (e as Error).message }; }
+  });
+  ipcMain.handle('recent:remove', (_e, filePath: string) => {
+    writeJson(recentFile(), loadRecent().filter(r => r.filePath !== filePath));
+    return { ok: true };
+  });
+  ipcMain.handle('recent:rename', async (_e, filePath: string, name: string) => {
+    try {
+      const clean = String(name || '').trim();
+      if (!clean) return { ok: false, message: 'Name cannot be empty.' };
+      if (!fs.existsSync(filePath)) return { ok: false, message: 'That project file no longer exists on disk.' };
+      const zip = await JSZip.loadAsync(fs.readFileSync(filePath));
+      const pj = zip.file('project.json');
+      if (!pj) return { ok: false, message: 'Invalid .nxcs file: project.json missing' };
+      const project = JSON.parse(await pj.async('string')) as Project;
+      project.name = clean;
+      zip.file('project.json', JSON.stringify(project, null, 2));
+      fs.writeFileSync(filePath, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
+      writeJson(recentFile(), loadRecent().map(r => r.filePath === filePath ? { ...r, name: clean } : r));
+      return { ok: true };
+    } catch (e) { return { ok: false, message: (e as Error).message }; }
+  });
 
   // ----- media IPC -----
   ipcMain.handle('media:pick', async () => {
@@ -598,7 +645,12 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('export:start', async (e, project: Project, opts: ExportOptions) => {
     if (currentExport) return { ok: false, message: 'An export is already running.' };
-    return runExport({ webContents: e.sender }, project, opts).catch(err => ({ ok: false, message: (err as Error).message }));
+    return runExport({ webContents: e.sender }, project, opts).catch(err => {
+      const e2 = err as NodeJS.ErrnoException;
+      return e2 && e2.code
+        ? { ok: false, message: describeSpawnError(e2), log: spawnErrorDetail(e2) }
+        : { ok: false, message: (err as Error).message };
+    });
   });
   ipcMain.handle('export:cancel', () => { if (currentExport) { currentExport.kill('SIGKILL'); currentExport = null; return { ok: true }; } return { ok: false, message: 'No export running' }; });
   ipcMain.handle('shell:open-folder', (_e, p: string) => { shell.showItemInFolder(p); return { ok: true }; });

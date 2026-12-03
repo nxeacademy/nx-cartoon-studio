@@ -8,6 +8,7 @@ import {
   CHAR_SEGMENT_SECONDS, MAX_CHAR_SEGMENTS,
 } from '../src/main/exportGraph';
 import { fpsFromSamples, formatBytes, formatDuration, summarizeProject } from '../src/shared/perf';
+import { characterLeftPct } from '../src/shared/timeline';
 
 /* Phase 9 — character-layer bake (graph builder + sampling helpers),
  * preview quality-mode state math and the performance dashboard's
@@ -64,7 +65,9 @@ describe('characterGeometryAt (the preview sampling, reused)', () => {
     const g = characterGeometryAt(charClip({}), asset, 1, 1920, 1080, 1920, 1080);
     expect(g.dispH).toBeCloseTo(0.46 * 1080, 5);
     expect(g.dispW).toBeCloseTo(0.46 * 1080 * 2, 5);
-    expect(g.centerX).toBeCloseTo(1920 * 0.18, 5);
+    // centre = left edge (characterLeftPct) + half the sprite width —
+    // the same convention as the DOM/Pixi preview (Phase 11 parity fix).
+    expect(g.centerX).toBeCloseTo(1920 * (characterLeftPct(charClip({})) / 100) + (0.46 * 1080 * 2) / 2, 5);
     expect(g.centerY).toBeCloseTo(0.96 * 1080 - (0.46 * 1080) / 2, 5);
     expect(g.rotationDeg).toBe(0);
     expect(g.opacity).toBe(1);
@@ -72,12 +75,12 @@ describe('characterGeometryAt (the preview sampling, reused)', () => {
   it('transform keyframes interpolate (x 0→100 over 2 s ⇒ +50 at t=1)', () => {
     const c = charClip({ keyframes: [kf(0, 'x', 0), kf(2, 'x', 100)] });
     const g = characterGeometryAt(c, asset, 1, 1920, 1080, 1920, 1080);
-    expect(g.centerX).toBeCloseTo(1920 * 0.18 + 50, 4);
+    expect(g.centerX).toBeCloseTo(1920 * (characterLeftPct(c) / 100) + (0.46 * 1080 * 2) / 2 + 50, 4);
   });
   it('rig pose keyframes drive the same channel (root.x → dx · dispH/175)', () => {
     const c = charClip({ keyframes: [kf(0, 'root.x', 0), kf(2, 'root.x', 50)] });
     const g = characterGeometryAt(c, asset, 1, 1920, 1080, 1920, 1080);
-    expect(g.centerX).toBeCloseTo(1920 * 0.18 + 25 * ((0.46 * 1080) / 175), 3);
+    expect(g.centerX).toBeCloseTo(1920 * (characterLeftPct(c) / 100) + (0.46 * 1080 * 2) / 2 + 25 * ((0.46 * 1080) / 175), 3);
   });
   it('rig root rotation lands in rotationDeg; opacity keyframes in opacity', () => {
     const c = charClip({ keyframes: [kf(0, 'root.rotation', 90), kf(0, 'opacity', 1), kf(2, 'opacity', 0)] });
@@ -89,8 +92,8 @@ describe('characterGeometryAt (the preview sampling, reused)', () => {
     const c = charClip({ properties: defaultProperties({ x: 100, y: 50 }) });
     const full = characterGeometryAt(c, asset, 0, 1920, 1080, 1920, 1080);
     const half = characterGeometryAt(c, asset, 0, 960, 540, 1920, 1080);
-    expect(full.centerX - 1920 * 0.18).toBeCloseTo(100, 5);
-    expect(half.centerX - 960 * 0.18).toBeCloseTo(50, 5);
+    expect(full.centerX - 1920 * (characterLeftPct(c) / 100)).toBeCloseTo((0.46 * 1080 * 2) / 2 + 100, 5);
+    expect(half.centerX - 960 * (characterLeftPct(c) / 100)).toBeCloseTo((0.46 * 540 * 2) / 2 + 50, 5);
   });
   it('an asset without dimensions falls back to a square sprite', () => {
     const g = characterGeometryAt(charClip({}), img('hero', 0, 0), 0, 1920, 1080, 1920, 1080);
@@ -111,20 +114,20 @@ describe('buildExportArgs — character bake', () => {
   it('a character clip becomes a looped input + overlay gated to its window', () => {
     const p = base();
     p.clips.push(charClip({ start: 1, duration: 2 }));
-    const { args } = buildExportArgs(p, opts, tmp, () => true);
-    const joined = args.join(' ');
+    const { args, filterGraph } = buildExportArgs(p, opts, tmp, () => true);
+    const joined = (args.join(' ') + ' ' + filterGraph);
     expect(joined).toContain('-loop 1');
     expect(joined).toContain('overlay=');
     expect(joined).toContain("enable='between(t,1,1.5)'");
     // The overlay chain feeds the text stage: overlay output precedes drawtext consumers.
-    expect(joined.indexOf('overlay=')).toBeLessThan(joined.indexOf('[vout]'));
+    expect(filterGraph.indexOf('overlay=')).toBeLessThan(filterGraph.indexOf('[vout]'));
   });
   it('character overlays sit BELOW text (drawtext consumes the overlay output)', () => {
     const p = base();
     p.clips.push(charClip({}));
     p.clips.push({ id: 't', trackId: 'track-text', assetId: null, name: 't', type: 'text', start: 0, duration: 4, in: 0, out: 4, properties: defaultProperties({ text: 'Hi' }), keyframes: [] });
-    const { args } = buildExportArgs(p, opts, tmp, () => true);
-    const fc = args[args.indexOf('-filter_complex') + 1];
+    const { args, filterGraph } = buildExportArgs(p, opts, tmp, () => true);
+    const fc = filterGraph;
     const overlayAt = fc.indexOf('overlay=');
     const drawAt = fc.indexOf('drawtext=');
     expect(overlayAt).toBeGreaterThan(-1);
@@ -135,21 +138,21 @@ describe('buildExportArgs — character bake', () => {
     const p = base();
     p.tracks = p.tracks.map(t => (t.kind === 'character' ? { ...t, visible: false } : t));
     p.clips.push(charClip({}));
-    const { args } = buildExportArgs(p, opts, tmp, () => true);
-    expect(args.join(' ')).not.toContain('overlay=');
+    const { args, filterGraph } = buildExportArgs(p, opts, tmp, () => true);
+    expect((args.join(' ') + ' ' + filterGraph)).not.toContain('overlay=');
   });
   it('a fully transparent character (opacity 0) is skipped entirely', () => {
     const p = base();
     p.clips.push(charClip({ properties: defaultProperties({ opacity: 0 }) }));
-    const { args } = buildExportArgs(p, opts, tmp, () => true);
-    expect(args.join(' ')).not.toContain('overlay=');
-    expect(args.join(' ')).not.toContain('/tmp/hero.png'); // no character input was added
+    const { args, filterGraph } = buildExportArgs(p, opts, tmp, () => true);
+    expect((args.join(' ') + ' ' + filterGraph)).not.toContain('overlay=');
+    expect((args.join(' ') + ' ' + filterGraph)).not.toContain('/tmp/hero.png'); // no character input was added
   });
   it('keyframed motion produces multiple gated overlays with different x', () => {
     const p = base();
     p.clips.push(charClip({ duration: 4, keyframes: [kf(0, 'x', 0), kf(4, 'x', 200)] }));
-    const { args } = buildExportArgs(p, opts, tmp, () => true);
-    const fc = args[args.indexOf('-filter_complex') + 1];
+    const { args, filterGraph } = buildExportArgs(p, opts, tmp, () => true);
+    const fc = filterGraph;
     const overlays = [...fc.matchAll(/overlay=x=(-?\d+):y=(-?\d+)/g)];
     expect(overlays.length).toBeGreaterThan(2);
     const xs = overlays.map(m => Number(m[1]));
@@ -160,16 +163,16 @@ describe('buildExportArgs — character bake', () => {
     p.clips.push(charClip({
       effects: { brightness: 0.2, contrast: 1, saturation: 1, blur: 0, chromaKey: { enabled: true, color: '#00ff00', tolerance: 30 }, speed: 1, reverse: false, mask: null },
     }));
-    const { args } = buildExportArgs(p, opts, tmp, () => true);
-    const joined = args.join(' ');
+    const { args, filterGraph } = buildExportArgs(p, opts, tmp, () => true);
+    const joined = (args.join(' ') + ' ' + filterGraph);
     expect(joined).toContain('eq=brightness=0.2');
     expect(joined).toContain('chromakey=0x00ff00');
   });
   it('rotation builds a rotate filter with an expanded canvas', () => {
     const p = base();
     p.clips.push(charClip({ properties: defaultProperties({ rotation: 90 }) }));
-    const { args } = buildExportArgs(p, opts, tmp, () => true);
-    expect(args.join(' ')).toMatch(/rotate=1\.5708:ow=\d+:oh=\d+/);
+    const { args, filterGraph } = buildExportArgs(p, opts, tmp, () => true);
+    expect((args.join(' ') + ' ' + filterGraph)).toMatch(/rotate=1\.5708:ow=\d+:oh=\d+/);
   });
 });
 

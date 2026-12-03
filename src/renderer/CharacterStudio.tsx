@@ -6,6 +6,7 @@ import type { Asset, CharacterProfile, CharacterViewSlot } from '@shared/types';
 import { CHARACTER_VIEW_SLOTS, uid } from '@shared/types';
 import { characterPrimaryAssetId, normalizeCharacter, searchCharacters } from '@shared/characters';
 import { pathToFileUrl } from '@shared/fileUrl';
+import { startPointerDrag } from './pointerDrag';
 import { applyChromaKey, hexToRgb, rgbToHex, sampleColor } from '@shared/chromaKey';
 import { ALL_PRESETS, NEUTRAL_POSE, StickFigurePreview, getPresetById, mergePresets, samplePose } from '../features/animation';
 import type { AnimationPreset } from '../features/animation';
@@ -508,9 +509,21 @@ export default function CharacterStudio() {
             const active = selected?.id === c.id;
             return (
               <div key={c.id} onClick={() => setSelectedId(c.id)}
+                onMouseDown={e => {
+                  // Phase 11: drag a character card straight onto the
+                  // timeline — the drag switches to the Editor view so
+                  // the tracks appear under the continuing gesture.
+                  if ((e.target as HTMLElement).closest('button')) return;
+                  startPointerDrag(e, {
+                    label: c.name, thumbUrl: a ? thumbUrl(a) : null,
+                    onDragStart: () => useStore.getState().setView('editor'),
+                    onTimelineDrop: t => useStore.getState().addCharacterToTimelineAt(c.id, t.trackId, t.time),
+                  });
+                }}
+                title={`${c.name} — click to edit, or drag onto the timeline's Character track`}
                 className={`nx-panel p-2.5 cursor-pointer transition ${active ? 'ring-2 ring-[#7C3AED] shadow-[0_6px_22px_rgba(124,58,237,.4)]' : 'hover:border-nx-primary'}`}>
                 <div className="h-[104px] rounded-lg overflow-hidden bg-[#232A5E] flex items-center justify-center mb-2" style={c.cutoutAssetId ? CHECKER : undefined}>
-                  {a && thumbUrl(a) ? <img src={thumbUrl(a)!} alt={c.name} className="w-full h-full object-cover" /> : <User size={30} className="text-nx-muted" />}
+                  {a && thumbUrl(a) ? <img src={thumbUrl(a)!} alt={c.name} className="w-full h-full object-cover" draggable={false} /> : <User size={30} className="text-nx-muted" />}
                 </div>
                 <div className="font-semibold text-[13px] truncate">{c.name}</div>
                 <div className="text-[10.5px] text-nx-muted truncate">{c.clothing || c.description || 'No description yet'}</div>

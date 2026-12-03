@@ -21,8 +21,19 @@ export interface NxBridge {
   projectRecovery(): Promise<{ ok: boolean; data?: { project: Project; at: string } }>;
   projectClearRecovery(): Promise<unknown>;
   recentList(): Promise<RecentProject[]>;
+  /** Phase 11: welcome-card actions. */
+  projectOpenPath(filePath: string): Promise<{ ok: boolean; message?: string; project?: Project }>;
+  recentRemove(filePath: string): Promise<unknown>;
+  recentRename(filePath: string, name: string): Promise<{ ok: boolean; message?: string }>;
+  /** Phase 11: resolve a dropped OS File to its real path (Electron
+   * webUtils). Returns '' in the browser shim / when unavailable. */
+  getPathForFile(file: File): string;
   mediaPick(): Promise<{ ok: boolean; assets: Asset[] }>;
   mediaImportFiles(files: FileList | File[]): Promise<Asset[]>;
+  /** Phase 11: import files already on disk by absolute path (the
+   * drag-and-drop landing path in Electron — paths come from
+   * getPathForFile, never from File.path). */
+  mediaImportPaths(paths: string[]): Promise<{ ok: boolean; assets: Asset[] }>;
   fileUrl(p: string): Promise<string>;
   aiGetSettings(): Promise<AiSettings>;
   aiSaveSettings(s: Partial<AiSettings>, key?: string): Promise<AiSettings>;
@@ -78,7 +89,7 @@ function webBridge(): NxBridge {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob); a.download = `${p.name}.nxcs.json`; a.click();
       const recents: RecentProject[] = JSON.parse(localStorage.getItem(LS_RECENT) || '[]');
-      recents.unshift({ id: p.id, name: p.name, filePath: '(browser download)', updatedAt: new Date().toISOString() });
+      recents.unshift({ id: p.id, name: p.name, filePath: '(browser download)', updatedAt: new Date().toISOString(), durationSec: p.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0), thumbnailPath: null });
       localStorage.setItem(LS_RECENT, JSON.stringify(recents.slice(0, 20)));
       return { ok: true, project: { ...p, filePath: '(browser download)' } };
     },
@@ -101,6 +112,19 @@ function webBridge(): NxBridge {
     },
     async projectClearRecovery() { localStorage.removeItem('nx-recovery'); },
     async recentList() { return JSON.parse(localStorage.getItem(LS_RECENT) || '[]'); },
+    async projectOpenPath() { return { ok: false, message: 'In the browser preview, projects are JSON downloads — use Open and pick the downloaded file.' }; },
+    async recentRemove(filePath: string) {
+      const list = (JSON.parse(localStorage.getItem(LS_RECENT) || '[]') as RecentProject[]).filter(r => r.filePath !== filePath);
+      localStorage.setItem(LS_RECENT, JSON.stringify(list));
+      return { ok: true };
+    },
+    async recentRename(filePath: string, name: string) {
+      const list = (JSON.parse(localStorage.getItem(LS_RECENT) || '[]') as RecentProject[]).map(r => r.filePath === filePath ? { ...r, name } : r);
+      localStorage.setItem(LS_RECENT, JSON.stringify(list));
+      return { ok: true };
+    },
+    getPathForFile() { return ''; },
+    async mediaImportPaths() { return { ok: false, assets: [] }; },
     async mediaPick() {
       return new Promise(resolve => {
         const input = document.createElement('input'); input.type = 'file'; input.multiple = true;
@@ -309,7 +333,15 @@ export function bridge(): NxBridge {
     projectRecovery: () => call('projectRecovery'),
     projectClearRecovery: () => call('projectClearRecovery'),
     recentList: () => call('recentList'),
+    projectOpenPath: fp => call('projectOpenPath', fp),
+    recentRemove: fp => call('recentRemove', fp),
+    recentRename: (fp, n) => call('recentRename', fp, n),
+    getPathForFile: f => {
+      try { return (nx.getPathForFile as unknown as (file: File) => string)(f) || ''; }
+      catch { return ''; }
+    },
     mediaPick: () => call('mediaPick'),
+    mediaImportPaths: (paths: string[]) => call('mediaImportPaths', paths),
     mediaImportFiles: async () => { throw new Error('Use mediaPick in desktop app'); },
     fileUrl: p => call('fileUrl', p),
     aiGetSettings: () => call('aiGetSettings'),

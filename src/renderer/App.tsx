@@ -25,7 +25,13 @@ import type { AnimationPreset, EasingName, Pose, PropertyTrack } from '../featur
 import PixiCharacterStage, { type PixiStageState } from './PixiCharacterStage';
 import type { AiSettings, Asset, Clip, Project } from '@shared/types';
 import { TEMPLATES, buildTemplateProject } from './templates';
-import { clipsAtTime, formatTimecode, projectDuration, sampleTransformProps } from '@shared/timeline';
+import { characterLeftPct, clipsAtTime, formatTimecode, projectDuration, sampleTransformProps } from '@shared/timeline';
+import { faceAnchorsFor } from '../features/animation/facial';
+import type { LipSyncResult } from '../features/animation';
+import { FaceOverlays } from '../features/animation/components/FaceOverlays';
+import FaceAnchorEditor from './FaceAnchorEditor';
+import { startPointerDrag } from './pointerDrag';
+import { useAudioPeaks, peaksPath } from './audioPeaks';
 import { cssImageUrl, pathToFileUrl } from '@shared/fileUrl';
 import { clipEffectsOf, cssClipPathFor, cssFilterFor, effectiveDuration, normalizeTransition, TRANSITION_TYPES } from '@shared/effects';
 import { fadeGainAt } from '@shared/audio';
@@ -100,9 +106,8 @@ function TopBar() {
         })}
         <button onClick={() => setOpenPanel(openPanel === 'nvidia' ? null : 'nvidia')} title="NVIDIA AI — opens as a floating panel" className={`nx-stack-btn flex items-center gap-1 px-2.5 py-[7px] rounded-[9px] text-[11.8px] whitespace-nowrap ${openPanel === 'nvidia' ? 'text-white font-semibold shadow-[0_4px_16px_rgba(124,58,237,.5)]' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`} style={openPanel === 'nvidia' ? { background: 'linear-gradient(135deg,#7C3AED,#4C1D95)' } : undefined}><Cpu size={15} />NVIDIA AI</button>
         <button onClick={() => setView('settings')} title="Application Settings" className={`nx-stack-btn flex items-center px-2 py-[7px] rounded-[9px] whitespace-nowrap ${view === 'settings' ? 'text-white' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`} style={view === 'settings' ? { background: 'linear-gradient(135deg,#7C3AED,#4C1D95)' } : undefined}><Settings size={17} /></button>
-        <div className="flex items-center gap-1 ml-1 text-nx-muted" aria-hidden>
-          <span className="w-6 text-center text-[13px] leading-none">─</span><span className="w-6 text-center text-[11px] leading-none">▢</span><span className="w-6 text-center text-[12px] leading-none">✕</span>
-        </div>
+        {/* Phase 11 UI sweep: the decorative ─ ▢ ✕ glyphs that sat here
+            were dead controls (the window has a real OS frame) — removed. */}
       </nav>
       <div className="flex items-center gap-1.5 shrink-0">
         {dirty && <span className="text-[11px] text-yellow-300" title="Unsaved changes">●</span>}
@@ -116,9 +121,76 @@ function TopBar() {
 }
 
 /* ---------------- Media library ---------------- */
+
+/**
+ * Phase 11: import files dropped from the OS. In Electron the real path
+ * comes from the preload's webUtils.getPathForFile — v1.0.0 read the
+ * removed `File.path`, got `undefined` for every file, and told the user
+ * to "use Import" (Boss: "drag & drop does not work at all"). In the web
+ * shim the File objects themselves are imported as blob URLs.
+ */
+export async function importDroppedFiles(files: File[]): Promise<void> {
+  const s = useStore.getState();
+  if (!files.length) return;
+  if (!bridge().isElectron) {
+    const assets = await bridge().mediaImportFiles(files);
+    if (assets.length) { s.addAssets(assets); s.setNotice(`Imported ${assets.length} asset(s) from drop.`); }
+    else s.setNotice('None of the dropped files could be imported (supported: MP4, MOV, WebM, MP3, WAV, OGG, PNG, JPG, GIF, SVG).');
+    return;
+  }
+  const paths = files.map(f => bridge().getPathForFile(f)).filter(Boolean);
+  if (!paths.length) { s.setNotice('Could not read the dropped files\' paths — use Import instead.'); return; }
+  const nx = window.nx as unknown as { mediaImportPaths: (p: string[]) => Promise<{ assets: Asset[] }> };
+  const r = await nx.mediaImportPaths(paths);
+  if (r.assets.length) s.addAssets(r.assets);
+  if (paths.length < files.length || r.assets.length < paths.length) {
+    s.setNotice(`Imported ${r.assets.length} of ${files.length} dropped file(s) — the rest were unsupported types or unreadable.`);
+  } else if (r.assets.length) {
+    s.setNotice(`Imported ${r.assets.length} asset(s) from drop.`);
+  } else {
+    s.setNotice('None of the dropped files could be imported (supported media types only).');
+  }
+}
+
+const KIND_BADGE: Record<Asset['kind'], { label: string; bg: string }> = {
+  video: { label: 'VIDEO', bg: '#2563EB' },
+  image: { label: 'IMG', bg: '#7C3AED' },
+  audio: { label: 'AUDIO', bg: '#0284C7' },
+  model: { label: 'CHAR', bg: '#DB2777' },
+  unknown: { label: 'FILE', bg: '#475569' },
+};
+
+/** Audio card face: the asset's REAL waveform (decoded peaks) + a hover
+ * preview-play button. Falls back to the icon while decoding. */
+function AudioThumb({ asset }: { asset: Asset }) {
+  const url = assetUrl(asset);
+  const peaks = useAudioPeaks(asset.id, url);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const toggle = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const el = audioRef.current; if (!el) return;
+    if (playing) { el.pause(); setPlaying(false); }
+    else { void el.play().then(() => setPlaying(true)).catch(() => setPlaying(false)); }
+  };
+  return (
+    <div className="relative w-full h-full group/audio">
+      {peaks
+        ? <svg viewBox="0 0 100 36" preserveAspectRatio="none" className="w-full h-full"><path d={peaksPath(peaks)} stroke="#38BDF8" strokeWidth="1.4" /></svg>
+        : <div className="w-full h-full flex items-center justify-center"><FileAudio size={26} className="text-nx-cyan" /></div>}
+      <span onClick={toggle} title={playing ? 'Stop preview' : 'Preview-play this audio'}
+        className={`absolute inset-0 m-auto w-7 h-7 rounded-full bg-black/55 text-white items-center justify-center cursor-pointer ${playing ? 'flex' : 'hidden group-hover/audio:flex'}`}>
+        {playing ? <Pause size={13} /> : <Play size={13} />}
+      </span>
+      <audio ref={audioRef} src={url} preload="metadata" onEnded={() => setPlaying(false)} onPause={() => setPlaying(false)} />
+    </div>
+  );
+}
+
 function MediaLibrary() {
-  const { project, addAssets, addClipFromAsset, addTextClip, setNotice } = useStore();
-  const [tab, setTab] = useState<'all' | 'video' | 'image' | 'audio'>('all');
+  const { project, addAssets, addClipFromAsset, addClipFromAssetAt, addTextClip, setNotice } = useStore();
+  const [tab, setTab] = useState<'all' | 'video' | 'image' | 'audio' | 'character'>('all');
+  const [sort, setSort] = useState<'newest' | 'name' | 'duration'>('newest');
   const [q, setQ] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const importMedia = async () => {
@@ -127,19 +199,29 @@ function MediaLibrary() {
   };
   const onDrop = async (e: React.DragEvent) => {
     e.preventDefault(); setDragOver(false);
-    const files = Array.from(e.dataTransfer.files);
-    if (!bridge().isElectron) { const assets = await bridge().mediaImportFiles(files); if (assets.length) { addAssets(assets); setNotice(`Imported ${assets.length} asset(s)`); } return; }
-    // Electron: use dropped file paths via the native picker equivalent
-    const paths = files.map(f => (f as File & { path?: string }).path).filter(Boolean) as string[];
-    if (paths.length) {
-      const nx = window.nx as unknown as { mediaImportPaths: (p: string[]) => Promise<{ assets: Asset[] }> };
-      const r = await nx.mediaImportPaths(paths);
-      if (r.assets.length) { addAssets(r.assets); setNotice(`Imported ${r.assets.length} asset(s)`); }
-    } else setNotice('Drag-and-drop paths are unavailable here — use Import.');
+    await importDroppedFiles(Array.from(e.dataTransfer.files));
   };
-  const filtered = project.assets.filter(a => (tab === 'all' || a.kind === tab) && a.name.toLowerCase().includes(q.toLowerCase()));
+  // Character filter: assets that belong to a character (profile art) or
+  // back a character clip, plus 'model' assets.
+  const charAssetIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const c of project.characters) {
+      (c.assetIds || []).forEach(id => ids.add(id));
+      if (c.primaryAssetId) ids.add(c.primaryAssetId);
+      if (c.cutoutAssetId) ids.add(c.cutoutAssetId);
+      if (c.views) Object.values(c.views).forEach(id => { if (id) ids.add(id); });
+    }
+    for (const cl of project.clips) if (cl.type === 'character' && cl.assetId) ids.add(cl.assetId);
+    return ids;
+  }, [project.characters, project.clips]);
+  const isCharAsset = (a: Asset) => a.kind === 'model' || charAssetIds.has(a.id);
+  const filtered = project.assets
+    .filter(a => (tab === 'all' || (tab === 'character' ? isCharAsset(a) : a.kind === tab)) && a.name.toLowerCase().includes(q.toLowerCase()))
+    .sort((x, y) => sort === 'name' ? x.name.localeCompare(y.name) : sort === 'duration' ? y.duration - x.duration : 0);
+  const shown = sort === 'newest' ? [...filtered].reverse() : filtered;
+  const usedCount = (id: string) => project.clips.filter(c => c.assetId === id).length;
   return (
-    <div className={`w-[218px] shrink-0 nx-panel m-1.5 mr-0 flex flex-col ${dragOver ? 'outline outline-2 outline-nx-primary' : ''}`}
+    <div data-media-library className={`w-[218px] shrink-0 nx-panel m-1.5 mr-0 flex flex-col ${dragOver ? 'outline outline-2 outline-nx-primary' : ''}`}
       onDragOver={e => { e.preventDefault(); setDragOver(true); }} onDragLeave={() => setDragOver(false)} onDrop={onDrop}>
       <div className="p-2.5 pb-0 flex items-center justify-between">
         <span className="font-semibold text-[13px]">Media Library</span>
@@ -152,26 +234,43 @@ function MediaLibrary() {
           <Search size={13} className="text-nx-muted" />
           <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search media..." className="bg-transparent border-none text-[12px] py-1.5 w-full" />
         </div>
-        <div className="flex gap-1">
-          {(['all', 'video', 'image', 'audio'] as const).map(t => (
-            <button key={t} onClick={() => setTab(t)} className={`px-2.5 py-1 rounded-md text-[11.5px] capitalize ${tab === t ? 'text-white font-semibold' : 'bg-nx-panel3 text-nx-muted'}`} style={tab === t ? { background: 'linear-gradient(135deg,#7C3AED,#5B21B6)' } : undefined}>{t}</button>
+        <div className="flex gap-1 flex-wrap">
+          {([['all', 'All'], ['video', 'Video'], ['image', 'Image'], ['audio', 'Audio'], ['character', 'Characters']] as const).map(([t, label]) => (
+            <button key={t} onClick={() => setTab(t)} className={`px-2.5 py-1 rounded-md text-[11.5px] ${tab === t ? 'text-white font-semibold' : 'bg-nx-panel3 text-nx-muted'}`} style={tab === t ? { background: 'linear-gradient(135deg,#7C3AED,#5B21B6)' } : undefined}>{label}</button>
           ))}
+          <select value={sort} onChange={e => setSort(e.target.value as typeof sort)} title="Sort media"
+            className="ml-auto bg-nx-panel3 text-nx-muted rounded-md text-[11.5px] px-1.5 py-1 border-none">
+            <option value="newest">Newest</option>
+            <option value="name">Name A–Z</option>
+            <option value="duration">Duration</option>
+          </select>
         </div>
-        {filtered.length === 0 && <p className="text-[12px] text-nx-muted leading-relaxed">No media yet. Click Import or drag files here. Supported: MP4, MOV, WebM, MP3, WAV, OGG, PNG, JPG, GIF, SVG.</p>}
+        {shown.length === 0 && <p className="text-[12px] text-nx-muted leading-relaxed">No media yet. Click Import or drag files here. Supported: MP4, MOV, WebM, MP3, WAV, OGG, PNG, JPG, GIF, SVG.</p>}
         <div className="grid grid-cols-2 gap-2">
-          {filtered.map(a => (
-            <button key={a.id} onDoubleClick={() => addClipFromAsset(a)} onClick={() => addClipFromAsset(a)} title={`${a.name} — click to add to timeline (${a.duration ? a.duration.toFixed(1) + 's' : 'no duration'})`}
-              className="nx-field rounded-[10px] overflow-hidden text-left hover:border-nx-primary transition-colors">
-              <div className="h-[62px] bg-[#232A5E] flex items-center justify-center overflow-hidden">
-                {thumbUrl(a) ? <img src={thumbUrl(a)!} alt={a.name} className="w-full h-full object-cover" />
-                  : a.kind === 'audio' ? <FileAudio size={26} className="text-nx-cyan" />
-                  : a.kind === 'video' ? <FileVideo size={26} className="text-nx-primary2" />
-                  : a.kind === 'model' ? <Box size={26} className="text-nx-accent" /> : <FileImage size={26} className="text-nx-muted" />}
+          {shown.map(a => {
+            const badge = KIND_BADGE[a.kind] || KIND_BADGE.unknown;
+            const used = usedCount(a.id);
+            return (
+              <div key={a.id} role="button" tabIndex={0}
+                onMouseDown={e => startPointerDrag(e, { label: a.name, thumbUrl: thumbUrl(a), onTimelineDrop: t => addClipFromAssetAt(a, t.trackId, t.time) })}
+                onClick={() => addClipFromAsset(a)} onDoubleClick={() => addClipFromAsset(a)}
+                title={`${a.name} — click to add to the timeline, or drag it onto a track (${a.duration ? a.duration.toFixed(1) + 's' : 'no duration'})`}
+                className="nx-field rounded-[10px] overflow-hidden text-left hover:border-nx-primary transition-colors cursor-pointer select-none">
+                <div className="h-[62px] bg-[#232A5E] flex items-center justify-center overflow-hidden relative">
+                  {a.kind === 'audio' ? <AudioThumb asset={a} />
+                    : thumbUrl(a) ? <img src={thumbUrl(a)!} alt={a.name} className="w-full h-full object-cover" draggable={false} />
+                    : a.kind === 'video' ? <FileVideo size={26} className="text-nx-primary2" />
+                    : a.kind === 'model' ? <Box size={26} className="text-nx-accent" /> : <FileImage size={26} className="text-nx-muted" />}
+                  <span className="absolute top-1 left-1 text-[8px] font-bold tracking-wide text-white rounded px-1 py-px shadow" style={{ background: badge.bg }}>{isCharAsset(a) && a.kind !== 'model' ? 'CHAR' : badge.label}</span>
+                  {a.duration > 0 && <span className="absolute bottom-1 right-1 text-[9px] font-semibold text-white bg-black/60 rounded px-1 py-px tabular-nums">{a.duration.toFixed(1)}s</span>}
+                  {used > 0 && <span className="absolute bottom-1 left-1 text-[9px] font-semibold text-emerald-200 bg-emerald-900/70 rounded px-1 py-px" title="Clips on the timeline using this asset">✓ ×{used}</span>}
+                </div>
+                <div className="px-1.5 py-1 text-[10.5px] truncate">{a.name}</div>
               </div>
-              <div className="px-1.5 py-1 text-[10.5px] truncate">{a.name}</div>
-            </button>
-          ))}
+            );
+          })}
         </div>
+        <p className="text-[10.5px] text-nx-muted leading-relaxed">Tip: drag a card onto the timeline to place it exactly where you want — or click to append it.</p>
       </div>
     </div>
   );
@@ -448,9 +547,14 @@ function Preview() {
     return () => cancelAnimationFrame(rafRef.current);
   }, [playing]);
 
-  // Drag a character directly in the preview: live transform update, and
-  // with keyframe-record ON the drop writes x/y keyframes at the playhead.
-  const dragCharRef = useRef<{ clipId: string; startX: number; startY: number; origX: number; origY: number } | null>(null);
+  // Drag a character directly in the preview: live transform update.
+  // Phase 11 (movement bug D3): v1.0.0 always wrote the BASE properties
+  // during the drag — on a clip WITH x/y keyframes the rendered position
+  // comes from the keyframes, so the character ignored the pointer and
+  // then jumped on drop. Now: when keyframe-record is ON, or the clip
+  // already has x/y keyframes, the drag writes a keyframe at the playhead
+  // (live, one undo step); otherwise it moves the base properties.
+  const dragCharRef = useRef<{ clipId: string; startX: number; startY: number; origX: number; origY: number; keyframed: boolean; autoKeyframed: boolean } | null>(null);
   const onCharMouseDown = (e: React.MouseEvent, clip: Clip) => {
     e.stopPropagation();
     const cTrack = useStore.getState().project.tracks.find(t => t.id === clip.trackId);
@@ -459,13 +563,18 @@ function Preview() {
     useStore.getState().beginHistory(); // pre-drag snapshot — undo must restore the pre-drag position
     const st = useStore.getState();
     const eff = sampleTransformProps(clip, st.playhead);
-    dragCharRef.current = { clipId: clip.id, startX: e.clientX, startY: e.clientY, origX: eff.x, origY: eff.y };
+    const hasXY = clip.keyframes.some(k => k.property === 'x' || k.property === 'y');
+    const keyframed = st.keyframeRecord || hasXY;
+    dragCharRef.current = { clipId: clip.id, startX: e.clientX, startY: e.clientY, origX: eff.x, origY: eff.y, keyframed, autoKeyframed: !st.keyframeRecord && hasXY };
     const onMove = (ev: MouseEvent) => {
       const d = dragCharRef.current; if (!d) return;
       // vp.x/vp.y are full-stage px and the proxy scaler compensates
       // them by the quality factor at render time (charPoseStyle), so
       // a screen-space drag delta maps 1:1 onto vp at every quality.
-      useStore.getState().setClipProps(d.clipId, { x: Math.round(d.origX + (ev.clientX - d.startX)), y: Math.round(d.origY + (ev.clientY - d.startY)) }, false);
+      const x = Math.round(d.origX + (ev.clientX - d.startX));
+      const y = Math.round(d.origY + (ev.clientY - d.startY));
+      if (d.keyframed) useStore.getState().addTransformKeyframes(d.clipId, { x, y }, useStore.getState().playhead, false);
+      else useStore.getState().setClipProps(d.clipId, { x, y }, false);
     };
     const onUp = () => {
       const d = dragCharRef.current; dragCharRef.current = null;
@@ -473,9 +582,10 @@ function Preview() {
       if (!d) return;
       const s2 = useStore.getState();
       const c2 = s2.project.clips.find(c => c.id === d.clipId);
-      if (s2.keyframeRecord && c2) {
-        s2.addTransformKeyframes(d.clipId, { x: c2.properties.x, y: c2.properties.y }, s2.playhead);
-        s2.setNotice(`Keyframe recorded at ${s2.playhead.toFixed(2)}s — x/y on "${c2.name}".`);
+      if (d.keyframed && c2) {
+        s2.setNotice(d.autoKeyframed
+          ? `Moved "${c2.name}" — it has position keyframes, so the drag updated the keyframe at ${s2.playhead.toFixed(2)}s (the character follows keyframes, not the base position).`
+          : `Keyframe recorded at ${s2.playhead.toFixed(2)}s — x/y on "${c2.name}".`);
       }
     };
     window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp);
@@ -493,7 +603,7 @@ function Preview() {
     const a = assetOf(c);
     const aspect = a && a.width > 0 && a.height > 0 ? a.width / a.height : 1;
     return {
-      height: '46%', aspectRatio: a && a.width > 0 && a.height > 0 ? `${a.width} / ${a.height}` : '1', left: `${18 + (c.start * 13) % 52}%`, bottom: '4%', opacity: vp.opacity,
+      height: '46%', aspectRatio: a && a.width > 0 && a.height > 0 ? `${a.width} / ${a.height}` : '1', left: `${characterLeftPct(c)}%`, bottom: '4%', opacity: vp.opacity,
       // Phase 9: vp.x/vp.y are FULL-stage px; inside the proxy scaler
       // (factor× layout) they are multiplied by the factor so the
       // character lands at the same spot at every quality.
@@ -563,18 +673,19 @@ function Preview() {
           ); })()}
           <TransitionLayer project={project} playhead={playhead} playing={playing} />
           {!videoClip && charClips.map(c => assetOf(c) ? (
-            pixiState === 'ready' ? (
-              <div key={c.id} data-char-hit={c.id} onMouseDown={e => onCharMouseDown(e, c)}
-                title={`${c.name} — drag to move${useStore.getState().keyframeRecord ? ' (keyframe record ON: drop writes a keyframe)' : ''}`}
-                className={`absolute rounded-lg cursor-move ${selectedClipId === c.id ? 'ring-2 ring-violet-300 shadow-[0_0_16px_rgba(139,92,246,.8)]' : ''}`}
-                style={{ ...charPoseStyle(c, playhead), zIndex: 4 }} />
-            ) : (
-              <FxImg key={c.id} clip={c} asset={assetOf(c)!}
-                onMouseDown={e => onCharMouseDown(e, c)}
-                title={`${c.name} — drag to move${useStore.getState().keyframeRecord ? ' (keyframe record ON: drop writes a keyframe)' : ''}`}
-                className={`absolute rounded-lg shadow-xl cursor-move ${selectedClipId === c.id ? 'ring-2 ring-violet-300 shadow-[0_0_16px_rgba(139,92,246,.8)]' : ''}`}
-                style={{ ...charPoseStyle(c, playhead), zIndex: 2 }} />
-            )
+            // Phase 11: ONE wrapper per character in both render modes —
+            // it carries the pose transform + drag, the sprite (DOM mode)
+            // or the transparent hit area (Pixi mode), and the FACE
+            // OVERLAYS (mouth + eyelids) that v1.0.0 never drew.
+            <div key={c.id} data-char-hit={c.id} onMouseDown={e => onCharMouseDown(e, c)}
+              title={`${c.name} — drag to move${useStore.getState().keyframeRecord ? ' (keyframe record ON: drop writes a keyframe)' : ''}`}
+              className={`absolute rounded-lg cursor-move ${selectedClipId === c.id ? 'ring-2 ring-violet-300 shadow-[0_0_16px_rgba(139,92,246,.8)]' : ''}`}
+              style={{ ...charPoseStyle(c, playhead), zIndex: pixiState === 'ready' ? 4 : 2 }}>
+              {pixiState !== 'ready' && (
+                <FxImg clip={c} asset={assetOf(c)!} className="w-full h-full object-contain rounded-lg shadow-xl block" />
+              )}
+              <FaceOverlays clip={c} characters={project.characters} localTime={playhead - c.start} />
+            </div>
           ) : null)}
           {!videoClip && onionSkin && (() => {
             const sel = charClips.find(c => c.id === selectedClipId);
@@ -633,6 +744,18 @@ function wavePath(seed: string): string {
   let d = 'M0 15';
   for (let x = 2; x <= 300; x += 2) { const a = 3 + rnd() * 11 * (0.55 + 0.45 * Math.sin(x / 34)); d += ` L${x} ${(15 - a).toFixed(1)} L${x} ${(15 + a).toFixed(1)}`; }
   return d;
+}
+
+/** Phase 11: timeline audio waveform from the asset's REAL decoded peaks
+ * (the v1.0.0 squiggle was a deterministic fake seeded by clip id). Falls
+ * back to the seeded shape only while decoding or when decoding fails. */
+function AudioClipWave({ clip, asset }: { clip: Clip; asset?: Asset }) {
+  const peaks = useAudioPeaks(asset?.id, asset ? assetUrl(asset) : null);
+  return (
+    <svg className="absolute inset-0 w-full h-full" preserveAspectRatio="none" viewBox={peaks ? '0 0 100 36' : '0 0 300 30'} aria-hidden>
+      <path d={peaks ? peaksPath(peaks) : wavePath(clip.id)} fill="none" stroke="#16B9FE" strokeWidth={peaks ? 1.1 : 1.6} vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
 }
 
 /* ---------------- Timeline ---------------- */
@@ -754,7 +877,7 @@ function Timeline() {
         <input type="range" min={6} max={120} value={pxPerSec} onChange={e => s.setZoom(parseInt(e.target.value))} className="w-[130px] nx-range" style={{ '--fill': `${((pxPerSec - 6) / 114) * 100}%` } as React.CSSProperties} />
         <span className="text-nx-muted text-[13px] leading-none ml-0.5">＋</span>
       </div>
-      <div ref={scrollRef} className="flex-1 overflow-auto relative" onMouseDown={e => { if (e.target === e.currentTarget) s.setPlayhead(timeFromEvent(e)); }}>
+      <div ref={scrollRef} data-timeline-scroll data-px-per-sec={pxPerSec} className="flex-1 overflow-auto relative" onMouseDown={e => { if (e.target === e.currentTarget) s.setPlayhead(timeFromEvent(e)); }}>
         <div style={{ width }} className="relative">
           <div className="flex sticky top-0 z-20 bg-nx-panel">
             <div className="w-[124px] shrink-0 border-r border-nx-border h-[22px]" />
@@ -782,7 +905,7 @@ function Timeline() {
                 )}
                 <button onClick={e => { e.stopPropagation(); s.toggleTrack(track.id, 'locked'); }} className={`p-0.5 rounded hover:bg-white/10 ${track.locked ? 'text-amber-300 bg-amber-400/15' : ''}`} title={track.locked ? 'Unlock track' : 'Lock track (blocks move / trim / split / delete)'}>{track.locked ? <Lock size={13} /> : <LockOpen size={13} className="opacity-60" />}</button>
               </div>
-              <div className="relative flex-1 h-[38px]" onMouseDown={e => { if (e.target === e.currentTarget) s.setPlayhead(timeFromEvent(e)); }}>
+              <div className="relative flex-1 h-[38px]" data-track-lane={track.id} onMouseDown={e => { if (e.target === e.currentTarget) s.setPlayhead(timeFromEvent(e)); }}>
                 {project.clips.filter(c => c.trackId === track.id).map(clip => {
                   const asset = project.assets.find(a => a.id === clip.assetId);
                   const fills: Record<string, string> = {
@@ -811,11 +934,7 @@ function Timeline() {
                       {clip.type === 'character' && thumb && (
                         <img src={thumb} alt={clip.name} className="absolute left-1/2 -translate-x-1/2 bottom-0 h-[30px] w-[30px] object-cover rounded-t-md" />
                       )}
-                      {clip.type === 'audio' && (
-                        <svg className="absolute inset-0 w-full h-full" preserveAspectRatio="none" viewBox="0 0 300 30" aria-hidden>
-                          <path d={wavePath(clip.id)} fill="none" stroke="#16B9FE" strokeWidth="1.6" />
-                        </svg>
-                      )}
+                      {clip.type === 'audio' && <AudioClipWave clip={clip} asset={asset} />}
                       {clip.type === 'effect' && (
                         <div className="absolute inset-0 flex items-center justify-around pointer-events-none">
                           {Array.from({ length: Math.max(1, Math.floor(clip.duration / 2)) }, (_, i) => <Sparkles key={i} size={15} />)}
@@ -1340,6 +1459,7 @@ function ExportDialog() {
           {exportRt.status === 'idle' && 'No render yet this session.'}
           {rendering && `${exportRt.stage}: ${exportRt.progress}% (elapsed ${exportRt.elapsedSec.toFixed(1)}s)`}
           {(exportRt.status === 'done' || exportRt.status === 'error' || exportRt.status === 'cancelled') && (exportRt.message || exportRt.status)}
+          {exportRt.log && <div className="mt-1 opacity-80">{exportRt.log}</div>}
         </div>
       )}
 
@@ -1444,10 +1564,62 @@ function TemplatesView() {
 /** Premium Welcome / Home view (Boss-approved improvement, 2026-12-03):
  * gradient hero in the reference art direction + recent projects. Opens on
  * app start (store default openPanel: 'home') and from the Home nav button. */
+function relTime(iso: string): string {
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const min = Math.floor(ms / 60000);
+  if (min < 1) return 'just now';
+  if (min < 60) return `${min} min ago`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h} h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 30) return `${d} d ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+/**
+ * Phase 11 (Boss report #4): the welcome screen. v1.0.0's recents were
+ * plain text rows whose only "action" was a note saying to reopen via
+ * the top bar — no thumbnail, no duration, no working Open. Now: real
+ * cards (thumbnail, name, last-opened, duration) with hover actions —
+ * Open (actually opens the file), Rename (rewrites the name inside the
+ * .nxcs), Remove (drops the entry) — plus a template starter row.
+ */
 function HomePanel() {
-  const { loadProject, setOpenPanel, setView, newProject, project } = useStore();
-  const [recent, setRecent] = useState<{ id: string; name: string; filePath: string; updatedAt: string }[]>([]);
-  useEffect(() => { void bridge().recentList().then(setRecent); }, []);
+  const { loadProject, setOpenPanel, setView, newProject, project, setNotice, dirty } = useStore();
+  const [recent, setRecent] = useState<import('@shared/types').RecentProject[]>([]);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState('');
+  const refresh = useCallback(() => { void bridge().recentList().then(setRecent); }, []);
+  useEffect(() => { refresh(); }, [refresh]);
+
+  const openRecent = async (r: import('@shared/types').RecentProject) => {
+    const res = await bridge().projectOpenPath(r.filePath);
+    if (res.ok && res.project) { loadProject(res.project); setView('editor'); setNotice(`Opened ${res.project.name}`); }
+    else setNotice(res.message || 'Could not open that project.');
+  };
+  const removeRecent = async (r: import('@shared/types').RecentProject) => {
+    await bridge().recentRemove(r.filePath);
+    refresh();
+    setNotice(`Removed "${r.name}" from recent projects (the file itself was not deleted).`);
+  };
+  const commitRename = async (r: import('@shared/types').RecentProject) => {
+    const name = renameText.trim();
+    setRenaming(null);
+    if (!name || name === r.name) return;
+    const res = await bridge().recentRename(r.filePath, name);
+    if (res.ok) { refresh(); setNotice(`Renamed project to "${name}".`); }
+    else setNotice(res.message || 'Rename failed.');
+  };
+  const useTemplate = (id: string, name: string) => {
+    if (dirty && !window.confirm('Your current project has unsaved changes. Replace it with this template?')) return;
+    const p = buildTemplateProject(id);
+    if (!p) { setNotice('Template not found.'); return; }
+    loadProject(p);
+    setView('editor');
+    setNotice(`Template loaded: ${name} — every clip is real and editable.`);
+  };
+
   return (
     <div>
       <div className="relative overflow-hidden px-5 py-6" style={{ background: 'linear-gradient(120deg,#2A1065 0%,#4C1D95 38%,#1D4ED8 100%)' }}>
@@ -1465,19 +1637,68 @@ function HomePanel() {
           <button className="px-4 py-2.5 rounded-lg bg-white/15 border border-white/35 text-white text-[13px] hover:bg-white/25 transition" onClick={() => setOpenPanel('export')}>Export Studio</button>
         </div>
       </div>
-      <div className="p-5 pt-4">
-        <h2 className="font-semibold mb-2 text-[13.5px]">Recent Projects</h2>
-        {recent.length === 0 && <p className="text-nx-muted text-[12.5px]">No saved projects yet. Save a project and it will appear here (persisted index in the app data folder).</p>}
-        <div className="flex flex-col gap-2">
+      <div className="p-5 pt-4 max-w-[1060px]">
+        <h2 className="font-semibold mb-2.5 text-[13.5px]">Recent Projects</h2>
+        {recent.length === 0 && <p className="text-nx-muted text-[12.5px]">No saved projects yet. Save a project and it will appear here as a card you can reopen with one click.</p>}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3" data-recent-grid>
           {recent.map(r => (
-            <div key={r.id + r.filePath} className="rounded-xl border border-nx-border bg-nx-panel2 px-3.5 py-2.5 flex items-center justify-between">
-              <div className="min-w-0"><div className="text-[13px] font-medium truncate">{r.name}</div><div className="text-[11px] text-nx-muted truncate">{r.filePath} · {new Date(r.updatedAt).toLocaleString()}</div></div>
-              <span className="text-[11px] text-nx-muted shrink-0 ml-2">Reopen via Open in the top bar</span>
+            <div key={r.id + r.filePath} data-recent-card className="nx-recent-card group rounded-2xl border border-nx-border bg-nx-panel2 overflow-hidden hover:border-nx-primary/70 hover:shadow-[0_10px_28px_rgba(0,0,0,.45)] transition-all">
+              <div className="relative h-[104px] bg-[#232A5E] overflow-hidden cursor-pointer" onClick={() => void openRecent(r)} title={`Open "${r.name}"`}>
+                {r.thumbnailPath
+                  ? <img src={pathToFileUrl(r.thumbnailPath)} alt="" className="w-full h-full object-cover" />
+                  : <div className="w-full h-full flex items-center justify-center" style={{ background: 'linear-gradient(135deg,#2A2160,#1B1440)' }}><LogoPlay size={40} /></div>}
+                {typeof r.durationSec === 'number' && r.durationSec > 0 && (
+                  <span className="absolute bottom-1.5 right-1.5 text-[10px] font-semibold text-white bg-black/65 rounded px-1.5 py-0.5 tabular-nums">{formatTimecode(r.durationSec)}</span>
+                )}
+                <div className="nx-recent-actions absolute top-1.5 right-1.5 flex gap-1">
+                  <button data-recent-rename onClick={e => { e.stopPropagation(); setRenaming(r.filePath); setRenameText(r.name); }} className="px-2 py-1 rounded-md bg-black/65 text-white text-[10.5px] hover:bg-black/85" title="Rename this project (rewrites the name inside the .nxcs file)">Rename</button>
+                  <button data-recent-remove onClick={e => { e.stopPropagation(); void removeRecent(r); }} className="px-2 py-1 rounded-md bg-black/65 text-red-200 text-[10.5px] hover:bg-black/85" title="Remove from this list (the file stays on disk)">Remove</button>
+                </div>
+              </div>
+              <div className="px-3 py-2.5">
+                {renaming === r.filePath ? (
+                  <div className="flex gap-1.5">
+                    <input autoFocus value={renameText} onChange={e => setRenameText(e.target.value)}
+                      onKeyDown={e => { if (e.key === 'Enter') void commitRename(r); if (e.key === 'Escape') setRenaming(null); }}
+                      className="nx-field flex-1 px-2 py-1 text-[12.5px] min-w-0" />
+                    <button onClick={() => void commitRename(r)} className="px-2 py-1 rounded-md bg-nx-primary text-white text-[11.5px] font-semibold">Save</button>
+                  </div>
+                ) : (
+                  <div className="text-[13px] font-semibold truncate" title={r.name}>{r.name}</div>
+                )}
+                <div className="text-[11px] text-nx-muted truncate mt-0.5" title={r.filePath}>{r.filePath}</div>
+                <div className="flex items-center justify-between mt-2">
+                  <span className="text-[11px] text-nx-muted">Last opened {relTime(r.updatedAt)}</span>
+                  <button data-recent-open onClick={() => void openRecent(r)} className="nx-btn-primary px-3 py-1.5 rounded-lg text-white text-[12px] font-semibold">Open</button>
+                </div>
+              </div>
             </div>
           ))}
         </div>
-        <h2 className="font-semibold mt-5 mb-1.5 text-[13.5px]">Current Project</h2>
-        <p className="text-[12.5px] text-nx-muted">{project.name} — {project.clips.length} clip(s), {project.assets.length} asset(s), {project.width}×{project.height} @ {project.fps} FPS, duration {projectDuration(project).toFixed(2)}s.</p>
+
+        <h2 className="font-semibold mt-6 mb-2.5 text-[13.5px]">Start from a template</h2>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {TEMPLATES.slice(0, 3).map(t => (
+            <div key={t.id} className="rounded-2xl border border-nx-border bg-nx-panel2 p-3.5 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13px] font-bold leading-snug">{t.name}</span>
+                <span className="shrink-0 text-[10px] px-2 py-0.5 rounded-full bg-nx-panel3 text-nx-muted">{t.category}</span>
+              </div>
+              <p className="text-[11.5px] text-nx-muted leading-relaxed flex-1 line-clamp-2">{t.description}</p>
+              <button onClick={() => useTemplate(t.id, t.name)} className="px-3 py-1.5 rounded-lg bg-nx-panel3 text-[12px] font-semibold hover:bg-[#2C3570] self-start">Use template</button>
+            </div>
+          ))}
+        </div>
+        <button onClick={() => setView('templates')} className="text-[12px] text-nx-primary2 underline mt-2">Browse all {TEMPLATES.length} templates</button>
+
+        <h2 className="font-semibold mt-6 mb-1.5 text-[13.5px]">Current Project</h2>
+        <div className="rounded-2xl border border-nx-border bg-nx-panel2 px-4 py-3 flex items-center gap-3 flex-wrap">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13.5px] font-semibold truncate">{project.name}</div>
+            <div className="text-[11.5px] text-nx-muted">{project.clips.length} clip(s) · {project.assets.length} asset(s) · {project.characters.length} character(s) · {project.width}×{project.height} @ {project.fps} FPS · duration {formatTimecode(projectDuration(project))}</div>
+          </div>
+          <button onClick={() => setView('editor')} className="nx-btn-primary px-3.5 py-2 rounded-lg text-white text-[12.5px] font-semibold">Open in Editor</button>
+        </div>
       </div>
     </div>
   );
@@ -1487,25 +1708,38 @@ function HomePanel() {
  * real asset grid. Clicking adds the asset to the timeline and the panel
  * STAYS OPEN (Boss's rule — adding media must not force-close the float). */
 function LibrarySheet({ kinds, emptyNote, children }: { kinds?: Asset['kind'][]; emptyNote: string; children?: React.ReactNode }) {
-  const { project, addClipFromAsset } = useStore();
-  const assets = kinds ? project.assets.filter(a => kinds.includes(a.kind)) : project.assets;
+  const { project, addClipFromAsset, addClipFromAssetAt } = useStore();
+  const [q, setQ] = useState('');
+  const assets = (kinds ? project.assets.filter(a => kinds.includes(a.kind)) : project.assets)
+    .filter(a => a.name.toLowerCase().includes(q.toLowerCase()));
   return (
     <div className="p-3 flex flex-col gap-2.5">
       {children}
+      <div className="flex items-center gap-1.5 bg-nx-panel2 rounded-lg px-2 border border-nx-border">
+        <Search size={13} className="text-nx-muted" />
+        <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search assets..." className="bg-transparent border-none text-[12px] py-1.5 w-full" />
+      </div>
       {assets.length === 0 && <p className="text-nx-muted text-[12.5px] leading-relaxed">{emptyNote}</p>}
       <div className="grid grid-cols-2 gap-2">
-        {assets.map(a => (
-          <button key={a.id} onClick={() => addClipFromAsset(a)} className="nx-field rounded-[10px] overflow-hidden text-left hover:border-nx-primary transition-colors" title={`${a.name} — click to add to the timeline`}>
-            <div className="h-[62px] bg-[#232A5E] flex items-center justify-center overflow-hidden">
-              {thumbUrl(a) ? <img src={thumbUrl(a)!} alt={a.name} className="w-full h-full object-cover" />
-                : a.kind === 'audio' ? <FileAudio size={26} className="text-nx-cyan" />
-                : a.kind === 'video' ? <FileVideo size={26} className="text-nx-primary2" />
-                : a.kind === 'model' ? <Box size={26} className="text-nx-accent" /> : <FileImage size={26} className="text-nx-muted" />}
+        {assets.map(a => {
+          const badge = KIND_BADGE[a.kind] || KIND_BADGE.unknown;
+          return (
+            <div key={a.id} role="button" tabIndex={0}
+              onMouseDown={e => startPointerDrag(e, { label: a.name, thumbUrl: thumbUrl(a), onDragStart: () => useStore.getState().setView('editor'), onTimelineDrop: t => addClipFromAssetAt(a, t.trackId, t.time) })}
+              onClick={() => addClipFromAsset(a)}
+              className="nx-field rounded-[10px] overflow-hidden text-left hover:border-nx-primary transition-colors cursor-pointer select-none" title={`${a.name} — click to add to the timeline, or drag it onto a track`}>
+              <div className="h-[62px] bg-[#232A5E] flex items-center justify-center overflow-hidden relative">
+                {a.kind === 'audio' ? <AudioThumb asset={a} />
+                  : thumbUrl(a) ? <img src={thumbUrl(a)!} alt={a.name} className="w-full h-full object-cover" draggable={false} />
+                  : a.kind === 'video' ? <FileVideo size={26} className="text-nx-primary2" />
+                  : a.kind === 'model' ? <Box size={26} className="text-nx-accent" /> : <FileImage size={26} className="text-nx-muted" />}
+                <span className="absolute top-1 left-1 text-[8px] font-bold tracking-wide text-white rounded px-1 py-px shadow" style={{ background: badge.bg }}>{badge.label}</span>
+                {a.duration > 0 && <span className="absolute bottom-1 right-1 text-[9px] font-semibold text-white bg-black/60 rounded px-1 py-px tabular-nums">{a.duration.toFixed(1)}s</span>}
+              </div>
+              <div className="px-1.5 py-1 text-[10.5px] truncate">{a.name}</div>
             </div>
-            <div className="px-1.5 py-1 text-[10.5px] truncate">{a.name}</div>
-            <div className="px-1.5 pb-1 text-[9.5px] text-nx-muted">{a.kind} · {a.duration ? `${a.duration.toFixed(1)}s` : '—'}</div>
-          </button>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
@@ -1664,58 +1898,152 @@ function RigStudioSection() {
   );
 }
 
-function AnimationPanel() {
-  const { project, selectedClipId, setNotice } = useStore();
-
-  // Per INTEGRATION.md §2: applying a preset / lip-sync / blink writes the
-  // module's converted keyframes onto the selected clip; with no clip selected
-  // a new Character-track clip is created at the playhead to receive them.
-  const deliver = (keyframes: Clip['keyframes'], label: string, durationSec: number) => {
-    const state = useStore.getState();
-    const p = state.project;
-    const selected = p.clips.find(c => c.id === state.selectedClipId);
-    if (selected) {
-      state.updateClip(selected.id, { keyframes: [...selected.keyframes, ...keyframes] });
-      setNotice(`${label}: ${keyframes.length} editable keyframes added to "${selected.name}".`);
-      return selected.start;
+/**
+ * Phase 11 — Animation Studio apply plumbing (the no-silent-no-op rules).
+ *
+ * v1.0.0's deliver() wrote keyframes onto whatever clip happened to be
+ * selected — including non-character clips — and, with nothing selected,
+ * created a PHANTOM character clip with `assetId: null` that the preview
+ * never renders. Lip-sync/blink "applied" onto it were invisible by
+ * construction (Boss's reports #2 and #3). The rules now:
+ *  1. The target is a REAL character clip with art: the explicitly chosen
+ *     one, else the selected character clip, else the character clip at
+ *     the playhead, else the first character clip.
+ *  2. If none exists but a character profile with art does, a real clip
+ *     is created from that profile (named after the character).
+ *  3. If neither exists, the apply REFUSES with a plain reason — it never
+ *     creates an invisible clip and never reports fake success.
+ *  4. Every successful apply selects its target, moves the playhead to
+ *     the target's start, and its notice names the clip + what changed.
+ */
+function resolveCharacterTarget(preferred?: Clip | null): Clip | null {
+  const state = useStore.getState();
+  const p = state.project;
+  const usable = (c?: Clip | null) => !!c && c.type === 'character' && !!c.assetId;
+  if (preferred && usable(preferred)) return preferred;
+  const selected = p.clips.find(c => c.id === state.selectedClipId);
+  if (selected && usable(selected)) return selected;
+  const atPlayhead = p.clips.find(c => usable(c) && state.playhead >= c.start && state.playhead < c.start + c.duration);
+  if (atPlayhead) return atPlayhead;
+  const first = p.clips.find(c => usable(c));
+  if (first) return first;
+  const track = p.tracks.find(t => t.kind === 'character') || p.tracks[0];
+  if (track) {
+    for (const profile of p.characters) {
+      if (state.addCharacterToTimelineAt(profile.id, track.id, state.playhead)) {
+        const created = useStore.getState().project.clips.find(c => c.id === useStore.getState().selectedClipId);
+        if (created) return created;
+      }
     }
-    const track = p.tracks.find(t => t.kind === 'character')!;
-    const clip: Clip = {
-      id: Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
-      trackId: track.id, assetId: null, name: label, type: 'character',
-      start: state.playhead, duration: Math.max(1, durationSec), in: 0, out: Math.max(1, durationSec),
-      properties: defaultPropertiesLocal(), keyframes,
-    };
-    useStore.setState(s => ({ project: { ...s.project, clips: [...s.project.clips, clip] }, dirty: true, selectedClipId: clip.id }));
-    setNotice(`${label}: new Character-track clip created with ${keyframes.length} editable keyframes. See it in the Video Editor timeline.`);
-    return clip.start;
-  };
-  const targetStart = () => {
-    const state = useStore.getState();
-    const selected = state.project.clips.find(c => c.id === state.selectedClipId);
-    return selected ? selected.start : state.playhead;
-  };
+  }
+  if (selected && selected.type === 'character' && !selected.assetId) {
+    state.setNotice(`"${selected.name}" is an empty clip with no character art, so animation on it can never be seen. Add a character in Character Studio — or delete the empty clip.`);
+    return null;
+  }
+  state.setNotice('Nothing to animate yet — add a character in Character Studio first, then apply.');
+  return null;
+}
 
+/** Keyframe-based applies (presets, blink): write onto the resolved
+ * character target, select it, and park the playhead at its start so the
+ * result is immediately visible in the preview. */
+function deliverAnimKeyframes(keyframes: Clip['keyframes'], label: string, preferred?: Clip | null, extraNote = ''): void {
+  const state = useStore.getState();
+  const target = resolveCharacterTarget(preferred);
+  if (!target) return;
+  state.updateClip(target.id, { keyframes: upsertClipKeyframes(target.keyframes, keyframes) });
+  state.select(target.id);
+  state.setPlayhead(target.start + 0.01);
+  state.setNotice(`${label}: ${keyframes.length} editable keyframes added to "${target.name}" — press Play in the preview to watch it.${extraNote}`);
+}
+
+/**
+ * Lip-sync apply (Phase 11): the viseme timeline goes onto the clip's
+ * FACIAL CHANNEL (clip.lipSync) — never pose keyframes, so the rig chart
+ * cannot jump. Legacy mouth/jaw keyframes from v1.0.0 applies are removed
+ * from the target so the two systems can't fight. A too-short clip is
+ * extended so the whole dialogue fits.
+ */
+function deliverLipSync(result: LipSyncResult, preferred?: Clip | null): void {
+  const state = useStore.getState();
+  const target = resolveCharacterTarget(preferred);
+  if (!target) return;
+  const legacy = target.keyframes.filter(k => k.property.startsWith('mouth.') || k.property.startsWith('jaw.'));
+  const patch: Partial<Clip> = {};
+  if (legacy.length) patch.keyframes = target.keyframes.filter(k => !legacy.includes(k));
+  if (result.duration > target.duration) { patch.duration = result.duration; patch.out = target.in + result.duration; }
+  if (Object.keys(patch).length) state.updateClip(target.id, patch);
+  state.applyLipSync(target.id, {
+    dialogue: result.dialogue,
+    duration: result.duration,
+    visemeTimeline: result.visemeTimeline.map(v => ({ time: v.time, viseme: v.viseme })),
+  });
+  state.select(target.id);
+  state.setPlayhead(target.start + 0.01);
+  state.setNotice(`Lip-sync applied to "${target.name}": ${result.visemeTimeline.length} mouth shapes over ${result.duration.toFixed(1)}s on the facial channel — press Play and watch the mouth on the character's face.${legacy.length ? ` (Removed ${legacy.length} old-style mouth keyframes.)` : ''} Pose keyframes untouched.`);
+}
+
+/** Face-anchor editor wired for one clip: edits land on the character
+ * profile when the clip belongs to a character (all of that character's
+ * clips share one face), else on the clip itself. */
+function FaceAnchorSection({ clip }: { clip: Clip }) {
+  const s = useStore();
+  const asset = s.project.assets.find(a => a.id === clip.assetId);
+  const profile = clip.characterId ? s.project.characters.find(c => c.id === clip.characterId) : undefined;
+  const anchors = faceAnchorsFor(clip, s.project.characters);
   return (
-    <div className="p-4">
-      <p className="text-nx-muted text-[12.5px] leading-relaxed">Real keyframe animation module (src/features/animation): {ALL_PRESETS.length} presets, a visual rig editor over the character art, live stick-figure preview, facial/blink tracks and Bangla + English lip-sync with a pronunciation dictionary. Applying writes real, editable keyframes onto the selected clip — or creates a new clip on the Character track (INTEGRATION.md §2).</p>
-      <p className="text-[12px] text-nx-muted mt-2">Target: {project.clips.find(c => c.id === selectedClipId) ? `selected clip "${project.clips.find(c => c.id === selectedClipId)!.name}"` : 'no clip selected — a new Character-track clip will be created at the playhead.'}</p>
-      <RigStudioSection />
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 mt-3 items-start">
-        <div className="rounded-2xl border border-nx-border bg-nx-panel2 p-3">
-          <AnimationPresetLibrary onApply={(preset: AnimationPreset) => deliver(presetToClipKeyframes(preset, targetStart()), `Preset: ${preset.name}`, preset.duration)} />
-        </div>
-        <div className="flex flex-col gap-4">
-          <LipSyncPanel onGenerate={(tracks, result) => deliver(tracksToClipKeyframes(tracks, targetStart(), 'lipsync'), 'Lip-sync', result.duration)} />
-          <BlinkPanel onGenerate={tracks => deliver(tracksToClipKeyframes(tracks, targetStart(), 'blink'), 'Blink track', 10)} />
-        </div>
-      </div>
+    <div className="border-t border-nx-border pt-2.5">
+      <div className="font-semibold text-[12px] mb-1.5">Face anchors <span className="text-nx-muted font-normal">{profile ? `(saved on ${profile.name} — shared by all of this character's clips)` : '(saved on this clip)'}</span></div>
+      <FaceAnchorEditor
+        imageUrl={asset ? assetUrl(asset) : null}
+        aspect={asset && asset.width > 0 && asset.height > 0 ? asset.width / asset.height : 1}
+        anchors={anchors}
+        onBegin={() => s.beginHistory()}
+        onChange={a => {
+          if (profile) {
+            s.updateCharacter(profile.id, { faceAnchors: a }, false);
+            if (clip.faceAnchors) s.updateClip(clip.id, { faceAnchors: null }, false);
+          } else {
+            s.setClipFaceAnchors(clip.id, a, false);
+          }
+        }} />
     </div>
   );
 }
 
-function defaultPropertiesLocal() {
-  return { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, volume: 1, text: '', fontSize: 48, color: '#ffffff', fontFamily: 'Inter, sans-serif' };
+function AnimationPanel() {
+  const { project, selectedClipId } = useStore();
+  const selected = project.clips.find(c => c.id === selectedClipId);
+  const targetStart = () => {
+    const t = resolveCharacterTarget();
+    return t ? t.start : useStore.getState().playhead;
+  };
+
+  return (
+    <div className="p-4">
+      <p className="text-nx-muted text-[12.5px] leading-relaxed">Real keyframe animation: {ALL_PRESETS.length} presets, a visual rig editor over the character art, blink tracks and Bangla + English lip-sync with a pronunciation dictionary. Lip-sync plays on the character's face through the facial channel; presets and blinks write real, editable keyframes.</p>
+      <p className="text-[12px] text-nx-muted mt-2">Target: {selected && selected.type === 'character' && selected.assetId ? `selected character clip "${selected.name}"` : 'the character clip at the playhead (or the first character clip) — every apply names the clip it wrote to.'}</p>
+      <RigStudioSection />
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 mt-3 items-start">
+        <div className="rounded-2xl border border-nx-border bg-nx-panel2 p-3">
+          <AnimationPresetLibrary onApply={(preset: AnimationPreset) => deliverAnimKeyframes(presetToClipKeyframes(preset, targetStart()), `Preset: ${preset.name}`)} />
+        </div>
+        <div className="flex flex-col gap-4">
+          <LipSyncPanel onGenerate={(_tracks, result) => deliverLipSync(result)} />
+          <BlinkPanel onGenerate={tracks => deliverAnimKeyframes(tracksToClipKeyframes(tracks, targetStart(), 'blink'), 'Blink track', null, ' The eyelids close on the character\'s face in the preview and in exports.')} />
+        </div>
+      </div>
+      {(() => {
+        const anchorClip = (selected && selected.type === 'character' && selected.assetId) ? selected : project.clips.find(c => c.type === 'character' && c.assetId);
+        return anchorClip ? (
+          <div className="rounded-2xl border border-nx-border bg-nx-panel2 p-3 mt-3 max-w-[520px]">
+            <div className="font-semibold text-[13px] mb-2">Face anchors — “{anchorClip.name}”</div>
+            <FaceAnchorSection clip={anchorClip} />
+          </div>
+        ) : null;
+      })()}
+    </div>
+  );
 }
 
 /* ---------------- Phase 8: Effects panel ----------------
@@ -1894,25 +2222,11 @@ function DockedSidePanel() {
   const setTab = s.setSidePanelTab;
   const [targetId, setTargetId] = useState<string | null>(null);
 
-  const deliver = (keyframes: Clip['keyframes'], label: string, durationSec: number, clipFor?: Clip) => {
-    const state = useStore.getState();
-    const p = state.project;
-    const target = clipFor || p.clips.find(c => c.id === state.selectedClipId);
-    if (target) {
-      state.updateClip(target.id, { keyframes: [...target.keyframes, ...keyframes] });
-      state.setNotice(`${label}: ${keyframes.length} editable keyframes added to "${target.name}".`);
-      return target.start;
-    }
-    const track = p.tracks.find(t => t.kind === 'character')!;
-    const clip: Clip = {
-      id: Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
-      trackId: track.id, assetId: null, name: label, type: 'character',
-      start: state.playhead, duration: Math.max(1, durationSec), in: 0, out: Math.max(1, durationSec),
-      properties: defaultPropertiesLocal(), keyframes,
-    };
-    useStore.setState(st => ({ project: { ...st.project, clips: [...st.project.clips, clip] }, dirty: true, selectedClipId: clip.id }));
-    state.setNotice(`${label}: new Character-track clip created with ${keyframes.length} editable keyframes.`);
-    return clip.start;
+  // Phase 11: applies go through the shared no-silent-no-op plumbing
+  // (resolveCharacterTarget / deliverAnimKeyframes / deliverLipSync) —
+  // the panel's chosen character clip is the preferred target.
+  const deliver = (keyframes: Clip['keyframes'], label: string, _durationSec: number, clipFor?: Clip) => {
+    deliverAnimKeyframes(keyframes, label, clipFor || target || null);
   };
 
   const charClips = project.clips.filter(c => c.type === 'character');
@@ -2007,9 +2321,10 @@ function DockedSidePanel() {
               <div className="font-semibold text-[12px] mb-1.5">Animation presets <span className="text-nx-muted font-normal">({ALL_PRESETS.length} — apply to {target ? `"${target.name}"` : 'a new Character clip'})</span></div>
               <AnimationPresetLibrary onApply={(preset: AnimationPreset) => deliver(presetToClipKeyframes(preset, target ? target.start : playhead), `Preset: ${preset.name}`, preset.duration, target || undefined)} />
             </div>
+            {target && <FaceAnchorSection clip={target} />}
             <div className="border-t border-nx-border pt-2.5 flex flex-col gap-3">
-              <LipSyncPanel onGenerate={(tracks, result) => deliver(tracksToClipKeyframes(tracks, target ? target.start : playhead, 'lipsync'), 'Lip-sync', result.duration, target || undefined)} />
-              <BlinkPanel onGenerate={tracks => deliver(tracksToClipKeyframes(tracks, target ? target.start : playhead, 'blink'), 'Blink track', 10, target || undefined)} />
+              <LipSyncPanel onGenerate={(_tracks, result) => deliverLipSync(result, target || null)} />
+              <BlinkPanel onGenerate={tracks => deliverAnimKeyframes(tracksToClipKeyframes(tracks, target ? target.start : playhead, 'blink'), 'Blink track', target || null, ' The eyelids close on the character\'s face in the preview and in exports.')} />
             </div>
           </div>
         )}
@@ -2112,7 +2427,7 @@ function AnimationView() {
     <div className="flex-1 overflow-y-auto">
       <div className="p-5 pb-0">
         <h1 className="text-xl font-bold">Animation Studio</h1>
-        <p className="text-nx-muted text-[12.5px] mt-1">The same animation module that lives in the editor's docked Animation panel — here with full room. Applying writes editable keyframes onto the selected clip or a new Character-track clip.</p>
+        <p className="text-nx-muted text-[12.5px] mt-1">The same animation module that lives in the editor's docked Animation panel — here with full room. Applies land on a real character clip (created from a Character Studio character when needed) and always report exactly what they wrote, where.</p>
       </div>
       <AnimationPanel />
     </div>
@@ -2159,6 +2474,22 @@ function Splash() {
   );
 }
 
+/** Phase 11: status footer as its own subscribed component — v1.0.0 read
+ * useStore.getState() during App's render (stale status) and labelled a
+ * megabyte value as "GB heap". */
+function StatusFooter() {
+  const { dirty, project } = useStore();
+  const mem = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
+  return (
+    <footer className="h-[26px] shrink-0 flex items-center px-3 gap-4 text-[11px] text-nx-muted border-t border-[#232A5E]" style={{ background: '#101233' }}>
+      <span className="flex items-center gap-1"><StatusCheckIcon size={14} />{dirty ? 'Unsaved changes (autosave recovery every 30s)' : `Project Saved: ${project.name}.nxcs`}</span>
+      <span className="hidden xl:flex items-center gap-1.5 mx-auto"><InfoIcon size={13} /> NVIDIA API Service {project.assets.length ? '· Sample assets loaded' : ''} · Memory: {mem ? `${(mem.usedJSHeapSize / 1048576).toFixed(1)} MB heap` : '—'}</span>
+      <span className="ml-auto">{bridge().isElectron ? 'Desktop app' : 'Browser preview — export & secure key storage require the desktop app'}</span>
+      <span className="flex items-center gap-1"><InfoIcon size={14} />Ready</span>
+    </footer>
+  );
+}
+
 export default function App() {
   const { view, setView, notice, setNotice, loadProject, setSidePanelTab } = useStore();
   const [recovery, setRecovery] = useState<{ project: Parameters<typeof loadProject>[0]; at: string } | null>(null);
@@ -2166,6 +2497,23 @@ export default function App() {
     void bridge().projectRecovery().then(r => { if (r.ok && r.data) setRecovery(r.data); });
   }, []);
   useEffect(() => { if (notice) { const t = setTimeout(() => setNotice(null), 6000); return () => clearTimeout(t); } }, [notice, setNotice]);
+  // Phase 11: global OS-drop shield. A file dropped ANYWHERE must never
+  // navigate the app window away (v1.0.0 allowed file:// navigation), and
+  // a drop that lands outside the Media Library still imports — instead
+  // of silently vanishing. Drops the library handled itself are marked
+  // defaultPrevented by its React handler and are not re-imported.
+  useEffect(() => {
+    const over = (e: DragEvent) => { e.preventDefault(); };
+    const drop = (e: DragEvent) => {
+      const files = e.dataTransfer ? Array.from(e.dataTransfer.files) : [];
+      const alreadyHandled = e.defaultPrevented;
+      e.preventDefault();
+      if (!alreadyHandled && files.length) void importDroppedFiles(files);
+    };
+    window.addEventListener('dragover', over);
+    window.addEventListener('drop', drop);
+    return () => { window.removeEventListener('dragover', over); window.removeEventListener('drop', drop); };
+  }, []);
 
   return (
     <div className="h-full flex flex-col bg-nx-bg text-nx-text">
@@ -2212,12 +2560,7 @@ export default function App() {
         {view === 'templates' && <TemplatesView />}
         {view === 'settings' && <SettingsView />}
       </div>
-      <footer className="h-[26px] shrink-0 flex items-center px-3 gap-4 text-[11px] text-nx-muted border-t border-[#232A5E]" style={{ background: '#101233' }}>
-        <span className="flex items-center gap-1"><StatusCheckIcon size={14} />{useStore.getState().dirty ? 'Unsaved changes (autosave recovery every 30s)' : `Project Saved: ${useStore.getState().project.name}.nxcs`}</span>
-        <span className="hidden xl:flex items-center gap-1.5 mx-auto"><InfoIcon size={13} /> NVIDIA API Service {useStore.getState().project.assets.length ? '· Sample assets loaded' : ''} · Memory: {(performance as unknown as { memory?: { usedJSHeapSize: number } }).memory ? `${((performance as unknown as { memory: { usedJSHeapSize: number } }).memory.usedJSHeapSize / 1048576).toFixed(1)} GB heap` : '—'}</span>
-        <span className="ml-auto">{bridge().isElectron ? 'Desktop app' : 'Browser preview — export & secure key storage require the desktop app'}</span>
-        <span className="flex items-center gap-1"><InfoIcon size={14} />Ready</span>
-      </footer>
+      <StatusFooter />
       <PanelHost />
       {notice && (
         <div className="fixed bottom-10 left-1/2 -translate-x-1/2 z-50 bg-nx-panel3 border border-nx-border rounded-xl px-4 py-2.5 text-[12.5px] shadow-2xl max-w-[640px] flex items-center gap-2">

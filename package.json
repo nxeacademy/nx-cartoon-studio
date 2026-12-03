@@ -42,5 +42,5 @@
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.main.json --noEmit"
   },
-  "version": "1.0.0"
+  "version": "1.1.0"
 }

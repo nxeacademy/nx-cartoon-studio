@@ -689,3 +689,148 @@ composite into exports now; the Phase 7 leftover note above is
 superseded by the Phase 9 section).
 Not started: templates (flagged off), final release pass (Ph.10).
 Removed from scope: all 3D (Boss, 2026-12-03 — studio is 2D-only).
+
+## Phase 11 — Total Bug-Fix + UI Polish (v1.1.0, 2026-12-03)
+
+Boss tested v1.0.0 on his real Windows PC and reported: export dies with
+"spawn ENAMETOOLONG", drag & drop dead everywhere, lip-sync Apply shows
+nothing on the character, auto-blink Apply is a silent no-op, welcome
+recents look weak, Media Library items look "average", character movement
+buggy. Root pattern (recorded in PLAN_V2.md): prior QA drove the WEB
+build; Boss runs the packaged Electron app. This pass therefore gates on
+a NEW permanent rule — **features must pass in the real Electron app**
+(Xvfb + CDP harness, `scripts/electron-harness/`), not only the web
+build. Reproduction first: `scripts/electron-harness/repro.js` drove
+v1.0.0 in real Electron and REPRODUCED R1 (OS drop), R3 (no internal
+drag existed), R5 (lip-sync invisible), R6 (blink invisible) before any
+fix. `verify11.js` is the companion proof for the fixed build.
+
+### BUGLOG (symptom → root cause → fix → regression proof)
+
+1. **Export "spawn ENAMETOOLONG"** (Boss screenshot, 3-scene project) →
+   the whole filter graph travelled as ONE inline `-filter_complex`
+   argv string; character-bake segments + transitions + drawtext push
+   it past the Windows ~32,767-char command-line limit → the graph now
+   goes via `-filter_complex_script` (temp file) ALWAYS; every other
+   spawn audited (probe/thumbnail args are short and bounded); raw
+   errno strings are never the user-facing message any more
+   (`src/main/spawnErrors.ts` maps ENAMETOOLONG/ENOENT/EACCES/… to a
+   plain sentence, raw detail goes to the render log) →
+   `scripts/verify-export-long-graph.js`: graph of 131,297 chars
+   renders a valid 28.0 s h264+aac MP4, longest argv entry 168 chars;
+   unit tests assert the argv bound.
+2. **Drag & drop dead** → two root causes: (a) Electron 33 removed
+   `File.path`, so the drop handler collected zero paths and showed
+   "paths are unavailable — use Import"; (b) internal drag (media card
+   → timeline, character card → timeline) was never implemented at all
+   (click-to-add only) → preload exposes `webUtils.getPathForFile`
+   (the only place a dropped File becomes a path); drops anywhere on
+   the window import instead of navigating the app away; media cards
+   and Character Studio cards drag onto timeline lanes via a unified
+   pointer-drag (`src/renderer/pointerDrag.ts`) landing through
+   `addClipFromAssetAt` / `addCharacterToTimelineAt` with kind checks
+   and plain-language refusals → Electron verify V1 (OS drop imports),
+   V2 (drop on preview imports, no navigation), V3 (card lands at
+   track+time), V10 (character card lands on the Character track).
+3. **Lip-sync invisible** → Apply wrote mouth/jaw POSE keyframes; the
+   preview renders flat sprites and never drew a mouth channel (the
+   "chart jumps, character doesn't move" Boss saw) → lip-sync now lives
+   on a separate FACIAL CHANNEL (`clip.lipSync`: clip-local viseme
+   timeline — it can never write pose keyframes again); the preview
+   draws a mouth-shape overlay on the character's face (DOM + over the
+   Pixi canvas) from face anchors (clip → character profile → rig
+   defaults; fitted anchors ship with the sample characters; a Face
+   Anchor editor adjusts any character); the same state is baked into
+   exports as PNG overlays → Electron verify V5a (facial channel
+   written, ZERO mouth/jaw keyframes, notice names the result, live
+   preview present), V5b (mouth overlay present and CHANGES with the
+   dialogue: viseme "A" → "wide"); unit tests for visemeAt /
+   mouthStateAt / anchors; export pixel proof (item 10).
+4. **Auto-blink silent no-op** → blink wrote eye scaleY keyframes that
+   nothing rendered → eyelid overlays now draw in the preview whenever
+   sampled eye openness drops (same anchors), and are baked into
+   exports → Electron verify V6 (eyelids drawn at the blink centre,
+   notice describes the visible result); eyeOpenAt unit tests.
+5. **Silent applies (class fix)** → every Apply/Generate on the
+   Animation surface now lands with a notice naming the target and the
+   result, or refuses plainly: presets, lip-sync, blink, pose
+   keyframes, transform keyframes; applying with no character refuses
+   ("Nothing to animate yet…") and creates NO phantom clip (v1.0.0's
+   fallback silently manufactured an empty clip) → Electron verify
+   V7a (46 keyframes onto a named clip + notice), V7b (refusal, clip
+   count unchanged).
+6. **Character movement bugs** → D1: the character's stage slot was
+   derived from `clip.start` in all three renderers, so sliding a clip
+   along the timeline TELEPORTED the character across the stage; the
+   slot now derives from character identity only (`characterLeftPct`,
+   one function for DOM + Pixi + bake). D2: `moveClip` moved the clip
+   but left its keyframes at the old absolute times (motion played at
+   the wrong place / clamped at edges); keyframes now shift with the
+   clip (trim-start correctly does NOT shift). D3 (found by the facial
+   pixel proof): the export bake's centre X omitted the sprite's
+   half-width term the preview applies, so exported characters sat
+   half a sprite-width LEFT of their preview position; fixed in
+   `characterGeometryAt` + the Phase 9 tests that had encoded the
+   wrong convention → unit tests (D1/D2/geometry), Electron verify V4
+   (preview drag moves base props exactly), V11 (timeline drag moves
+   clip AND keyframes together, deltas 2.00/2.00).
+7. **Welcome screen recents** → v1.0.0 showed plain text rows whose
+   only "action" was a note to use the top bar → real cards now:
+   thumbnail (project image asset / video thumb), duration badge,
+   last-opened, working Open (new `project:open-path` IPC), Rename
+   (rewrites the name inside the .nxcs), Remove (entry only, file
+   kept); the recent index stores duration + thumbnail at save time →
+   Electron verify V8 (card renders with image + Open actually loads
+   the seeded project), V8b (Remove drops the card, file survives).
+8. **Media Library "average"** → cards now carry kind badges +
+   durations, category chips incl. Characters, REAL decoded waveforms
+   on audio cards (`src/renderer/audioPeaks.ts`, decodeAudioData
+   peaks — never a fake pattern), sort control, hover play for audio
+   → Electron verify V9 (5 chips; audio card shows waveform path +
+   AUDIO badge + duration).
+9. **General UI sweep** → every nav view + both floating panels driven
+   in real Electron (`scripts/electron-harness/sweep-views.js`): all 12
+   views mount their landmarks, 0 horizontal overflow; screenshots
+   reviewed (editor, welcome, animation, documentary, audio, settings).
+   Small fry fixed along the way: the footer heap readout divided by
+   1048576 (MB) but was labelled "GB"; the TopBar carried decorative
+   ─ ▢ ✕ glyphs that looked like window controls but did nothing —
+   removed; the Animation view header still claimed lip-sync writes
+   pose keyframes — copy corrected to the facial channel.
+10. **Facial export bake** (companion to 3/4) → the bake composites the
+    same facial state as PNG overlays (shared `mouthPngBytes` /
+    `eyelidPngBytes` rasterisers), sampled per segment, anchors rotated
+    with the sprite → `scripts/verify-export-phase11.js`: same scene
+    rendered plain vs lip-sync+blink — at the mouth anchor the plain
+    frame shows the bare sprite (0,188,0) and the facial frame the
+    mouth interior (84,15,29); at the eye anchor the plain frame is
+    bare sprite and the blink frame is the opaque eyelid skin
+    (231,183,158). Graph-level unit tests assert overlay inputs exist
+    for facial clips and NONE for plain clips.
+11. **Eyelid nearly invisible** (found by item 10's pixel proof, after
+    the first pass) → the first eyelid raster was an 18%-alpha shadow
+    plus a hairline lash — present in the DOM and the graph but
+    invisible on a real face in preview AND export → both rasterisers
+    (PNG `eyelidPngBytes` + the mirrored preview `EyelidSvg`) now draw
+    an opaque skin-toned lid bounded by a dark ∪-curved lash line →
+    the same pixel proof above (eye anchor reads eyelid skin, and
+    reads bare sprite when the eyes are open).
+12. **Harness traps** (QA infrastructure, not app bugs) → a crashed
+    Electron QA run can linger and keep answering on the shared CDP
+    port, silently redirecting the next run to the WRONG app instance
+    (a recents seed "didn't load" because CDP was talking to a leftover
+    instance with a different HOME); and CDP clicks at off-viewport
+    coordinates land nowhere (the tall Animation view made early
+    verify runs report false failures) → the harness now takes a
+    unique port per run, kills the whole process tree on cleanup, and
+    scrolls targets into view before clicking. Also: vite preview
+    binds IPv6 `localhost` — the web harness polls `localhost`, not
+    127.0.0.1.
+
+### Verification cycles (standing rule)
+- **Pre-cycle runs** (same tree shape, before the item-11 eyelid fix
+  and the version bump): unit 415/415, Electron verify11 14/14, web
+  verify 5/5, all export verifiers green, all-views sweep clean.
+  The eyelid fix restarted the count, per the rule.
+- **Cycle 1 — recorded below on the final tree.**
+- **Cycle 2 — recorded below on the final tree.**

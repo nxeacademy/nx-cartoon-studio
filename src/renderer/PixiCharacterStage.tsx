@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { Application, Assets, BlurFilter, ColorMatrixFilter, Graphics, Sprite, type Texture } from 'pixi.js';
 import { useStore, PREVIEW_QUALITY_FACTORS } from './store';
-import { clipsAtTime, sampleTransformProps } from '@shared/timeline';
+import { characterLeftPct, clipsAtTime, sampleTransformProps } from '@shared/timeline';
 import { pathToFileUrl } from '@shared/fileUrl';
 import { clipEffectsOf } from '@shared/effects';
 import { chromaUrlState, requestChromaUrl } from './chromaPreview';
@@ -149,7 +149,7 @@ export default function PixiCharacterStage({ onStateChange }: { onStateChange: (
             const dispH = H * 0.46 * vp.scale * bt.scale;
             const dispW = dispH * (sp.texture.width / sp.texture.height);
             const k = dispH / 175; // rig design units → px (175 ≈ full-body span)
-            const leftPct = (18 + ((clip.start * 13) % 52)) / 100;
+            const leftPct = characterLeftPct(clip) / 100;
             sp.width = dispW;
             sp.height = dispH;
             if (vp.flipX) sp.scale.x = -Math.abs(sp.scale.x);

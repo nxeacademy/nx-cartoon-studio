@@ -32,6 +32,23 @@ export function sampleTransformProps(clip: Clip, atTime: number): Clip['properti
   return out;
 }
 
+/**
+ * Phase 11 (movement bug D1): a character's default on-stage horizontal slot.
+ * v1.0.0 derived this from `clip.start`, so merely MOVING a clip sideways on
+ * the timeline teleported the character across the stage (identically in the
+ * DOM preview, the Pixi stage and the export bake). The slot now depends ONLY
+ * on the character's identity — the same character keeps the same stage
+ * position in every scene, and different characters get different slots.
+ * All three renderers (DOM preview, Pixi, FFmpeg bake) use this one function.
+ */
+export function characterLeftPct(clip: { characterId?: string | null; id: string }): number {
+  const key = clip.characterId || clip.id;
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  const slot = hash % 5; // 5 stage slots
+  return 13 + slot * 9.5; // 13% .. 51%
+}
+
 export function projectDuration(p: Project): number {
   return p.clips.reduce((max, c) => Math.max(max, c.start + c.duration), 0);
 }
@@ -76,7 +93,17 @@ export function clampTrim(clip: Clip, edge: 'start' | 'end', newTime: number, as
 }
 
 export function moveClip(clip: Clip, newStart: number): Clip {
-  return { ...clip, start: Math.max(0, newStart) };
+  const start = Math.max(0, newStart);
+  const delta = start - clip.start;
+  // Phase 11 (movement bug D2): keyframes are stored at absolute times,
+  // but they belong to the clip's CONTENT. v1.0.0 moved the clip and left
+  // its keyframes behind, so a dragged character clip played its motion
+  // at the old timeline position (or clamped at the clip edge — visible
+  // as glitches/teleports). Shift them with the clip. (Trim-start is the
+  // opposite case: start and `in` move together, so content points keep
+  // their absolute time — clampTrim correctly does not shift.)
+  if (!delta || !clip.keyframes.length) return { ...clip, start };
+  return { ...clip, start, keyframes: clip.keyframes.map(k => ({ ...k, time: k.time + delta })) };
 }
 
 export function splitClip(clip: Clip, atTime: number): [Clip, Clip] | null {

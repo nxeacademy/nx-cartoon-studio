@@ -6,9 +6,13 @@ import {
   normalizeTransition, trimNum, xfadeName,
 } from '../shared/effects';
 import { clampPan } from '../shared/audio';
-import { sampleTransformProps } from '../shared/timeline';
+import { characterLeftPct, sampleTransformProps } from '../shared/timeline';
 import { sampleClipPose } from '../features/animation/engine';
 import { bodyPoseTransform } from '../features/animation/rig';
+import {
+  EYELID_ASPECT, MOUTH_ASPECT, eyeOpenAt, eyelidPngBytes, faceAnchorsFor,
+  mouthPngBytes, mouthStateAt, type MouthState,
+} from '../features/animation/facial';
 import type { Clip } from '../shared/types';
 
 /**
@@ -51,9 +55,10 @@ function num(v: unknown, fallback: number): number {
  * bodyPoseTransform (rig pose → body-level sprite transform) — and the
  * layout constants are the preview's own (see charPoseStyle in App.tsx
  * and PixiCharacterStage): the sprite's height is 46% of the frame,
- * its centre sits at leftPct = (18 + (clip.start·13) mod 52)% of the
- * width with its bottom edge at 96% of the height, rig offsets are
- * dispH/175 px per rig unit. Two documented mappings:
+ * its centre sits at characterLeftPct(clip)% of the width (Phase 11:
+ * an identity-based stage slot — v1.0.0 derived it from clip.start, so
+ * dragging a clip sideways teleported the character) with its bottom
+ * edge at 96% of the height, rig offsets are dispH/175 px per rig unit. Two documented mappings:
  *  - Clip x/y offsets are stored in preview pixels; the export treats
  *    them as PROJECT-space pixels (project.width × project.height)
  *    scaled linearly to the output size, so at the common case
@@ -98,10 +103,17 @@ export function characterGeometryAt(
   const dispH = 0.46 * H * Math.max(0.05, vp.scale) * Math.max(0.05, bt.scale);
   const dispW = dispH * aspect;
   const k = dispH / 175; // rig design units → px (175 ≈ full-body span)
-  const leftPct = (18 + ((clip.start * 13) % 52)) / 100;
+  const leftPct = characterLeftPct(clip) / 100;
   const sx = projectW > 0 ? W / projectW : 1;
   const sy = projectH > 0 ? H / projectH : 1;
-  const centerX = W * leftPct + vp.x * sx + bt.dx * k;
+  // characterLeftPct is the sprite box's LEFT edge in BOTH preview
+  // renderers (DOM: CSS `left`; Pixi: centre = W·leftPct + dispW/2).
+  // The centre is therefore left + dispW/2 — v1.0.0's bake omitted the
+  // dispW/2 term, so exported characters sat half a sprite-width LEFT
+  // of where the preview showed them (Phase 11 find, via the facial
+  // bake pixel proof; the Phase 9 tests had encoded the same wrong
+  // convention, so they never caught it).
+  const centerX = W * leftPct + dispW / 2 + vp.x * sx + bt.dx * k;
   const bottom = 0.96 * H + vp.y * sy + bt.dy * k;
   return {
     dispW, dispH, centerX, centerY: bottom - dispH / 2,
@@ -159,7 +171,7 @@ export function characterSegmentBounds(clip: Clip, maxSegments = MAX_CHAR_SEGMEN
 export function buildExportArgs(
   project: Project, opts: ExportOptions, tmpDir: string,
   fileExists: (p: string) => boolean = fs.existsSync,
-): { args: string[]; cleanup: string[] } {
+): { args: string[]; cleanup: string[]; filterGraph: string; filterGraphPath: string } {
   const byId = new Map(project.assets.map(a => [a.id, a]));
   const cleanup: string[] = [];
   // Phase 7: Director placeholder assets live in the project as data URIs
@@ -332,6 +344,108 @@ export function buildExportArgs(
       filters.push(`${vLabel}[ch${ci}_${j}]overlay=x=${ox}:y=${oy}:eof_action=pass:enable='between(t,${trimNum(s.t0)},${trimNum(s.t1)})'[vo${ci}_${j}]`);
       vLabel = `[vo${ci}_${j}]`;
     });
+
+    /* ---------- Phase 11: facial bake (mouth + eyelids) ----------
+     * The preview draws mouth/eyelid overlays on the character's face
+     * (features/animation/facial.ts); the bake composites the SAME state
+     * as PNG overlays, sampled per segment at the segment midpoint with
+     * the segment's own geometry. Mouth shapes are rasterised by the
+     * shared mouthPngBytes (one input per distinct shape); eyelids use
+     * one shared eyelidPngBytes. Anchor offsets rotate with the sprite
+     * (rotation is about the sprite centre, which the geometry already
+     * gives), and the mouth layer itself is pre-rotated by the same
+     * angle so it stays glued to the face. */
+    const anchors = faceAnchorsFor(clip, project.characters);
+    const faceSegs = segs.map(s => {
+      const local = (s.t0 + s.t1) / 2 - clip.start;
+      return { ...s, mouth: mouthStateAt(clip, local), eyeOpen: eyeOpenAt(clip, local) };
+    });
+    const lidSegs = faceSegs.filter(f => f.eyeOpen !== null && f.eyeOpen < 0.7);
+    const mouthKeyOf = (m: MouthState) => m.viseme || `s${m.open.toFixed(2)}_${m.width.toFixed(2)}_${m.round.toFixed(2)}`;
+    const mouthInputs = new Map<string, { idx: number; uses: number; shape: MouthState; labels: string[] }>();
+    for (const f of faceSegs) {
+      if (!f.mouth) continue;
+      const k = mouthKeyOf(f.mouth);
+      if (!mouthInputs.has(k)) mouthInputs.set(k, { idx: -1, uses: 0, shape: f.mouth, labels: [] });
+      mouthInputs.get(k)!.uses++;
+    }
+    for (const [k, rec] of mouthInputs) {
+      const file = path.join(tmpDir, `mouth-${ci}-${k.replace(/[^a-zA-Z0-9_.-]/g, '_')}.png`);
+      fs.writeFileSync(file, Buffer.from(mouthPngBytes(rec.shape)));
+      cleanup.push(file);
+      rec.idx = inputCount++;
+      args.push('-loop', '1', '-t', trimNum(Math.max(0.1, clip.duration)), '-i', file);
+      if (rec.uses > 1) {
+        rec.labels = Array.from({ length: rec.uses }, (_, j) => `[fm${ci}_${k.replace(/[^a-zA-Z0-9]/g, '')}_${j}]`);
+        filters.push(`[${rec.idx}:v]fps=${opts.fps},split=${rec.uses}${rec.labels.join('')}`);
+      }
+    }
+    let lidIdx = -1;
+    const lidLabels: string[] = [];
+    if (lidSegs.length > 0) {
+      const file = path.join(tmpDir, `eyelid-${ci}.png`);
+      fs.writeFileSync(file, Buffer.from(eyelidPngBytes()));
+      cleanup.push(file);
+      lidIdx = inputCount++;
+      args.push('-loop', '1', '-t', trimNum(Math.max(0.1, clip.duration)), '-i', file);
+      const uses = lidSegs.length * 2;
+      if (uses > 1) {
+        for (let j = 0; j < uses; j++) lidLabels.push(`[fl${ci}_${j}]`);
+        filters.push(`[${lidIdx}:v]fps=${opts.fps},split=${uses}${lidLabels.join('')}`);
+      }
+    }
+    let lidUse = 0;
+    faceSegs.forEach((f, j) => {
+      const rad = (f.g.rotationDeg * Math.PI) / 180;
+      const cos = Math.cos(rad), sin = Math.sin(rad);
+      const place = (a: { x: number; y: number; size: number }, aspect: number) => {
+        const w = Math.max(4, Math.round(a.size * f.g.dispW));
+        const h = Math.max(3, Math.round(w * aspect));
+        const dx = (a.x - 0.5) * f.g.dispW;
+        const dy = (a.y - 0.5) * f.g.dispH;
+        const rx = dx * cos - dy * sin;
+        const ry = dx * sin + dy * cos;
+        let bw = w, bh = h;
+        if (Math.abs(f.g.rotationDeg) > 0.01) {
+          bw = Math.max(2, Math.ceil(Math.abs(w * cos) + Math.abs(h * sin)));
+          bh = Math.max(2, Math.ceil(Math.abs(w * sin) + Math.abs(h * cos)));
+        }
+        return { w, h, bw, bh, cx: f.g.centerX + rx, cy: f.g.centerY + ry };
+      };
+      const faceChain = (src: string, p: { w: number; h: number; bw: number; bh: number }, extraAa: number) => {
+        const chain: string[] = [
+          `fps=${opts.fps}`,
+          `trim=start=${trimNum(Math.max(0, f.t0 - clip.start))}:end=${trimNum(Math.max(0.01, f.t1 - clip.start))}`,
+          `setpts=PTS-STARTPTS+${trimNum(f.t0)}/TB`,
+          `scale=${p.w}:${p.h}`,
+          'format=yuva420p',
+        ];
+        if (Math.abs(f.g.rotationDeg) > 0.01) {
+          chain.push(`rotate=${trimNum(rad)}:ow=${p.bw}:oh=${p.bh}:fillcolor=black@0`);
+        }
+        const aa = Math.max(0, Math.min(1, f.g.opacity * extraAa));
+        if (aa < 0.999) chain.push(`colorchannelmixer=aa=${trimNum(aa)}`);
+        return `${src}${chain.join(',')}`;
+      };
+      if (f.mouth) {
+        const rec = mouthInputs.get(mouthKeyOf(f.mouth))!;
+        const src = rec.uses > 1 ? rec.labels.shift()! : `[${rec.idx}:v]`;
+        const p = place(anchors.mouth, MOUTH_ASPECT);
+        filters.push(`${faceChain(src, p, 1)}[fcm${ci}_${j}]`);
+        filters.push(`${vLabel}[fcm${ci}_${j}]overlay=x=${Math.round(p.cx - p.bw / 2)}:y=${Math.round(p.cy - p.bh / 2)}:eof_action=pass:enable='between(t,${trimNum(f.t0)},${trimNum(f.t1)})'[fvo${ci}_${j}]`);
+        vLabel = `[fvo${ci}_${j}]`;
+      }
+      if (f.eyeOpen !== null && f.eyeOpen < 0.7) {
+        const aa = Math.max(0.15, Math.min(1, (0.7 - f.eyeOpen) / 0.5));
+        for (const a of [anchors.eyeL, anchors.eyeR]) {
+          const src = lidLabels.length > 0 ? lidLabels[lidUse++] : `[${lidIdx}:v]`;
+          const p = place(a, EYELID_ASPECT);
+          filters.push(`${faceChain(src, p, aa)}[fcl${ci}_${j}_${lidUse}]`);
+          filters.push(`${vLabel}[fcl${ci}_${j}_${lidUse}]overlay=x=${Math.round(p.cx - p.bw / 2)}:y=${Math.round(p.cy - p.bh / 2)}:eof_action=pass:enable='between(t,${trimNum(f.t0)},${trimNum(f.t1)})'[flo${ci}_${j}_${lidUse}]`);
+          vLabel = `[flo${ci}_${j}_${lidUse}]`;
+        }
+      }
+    });
   });
 
   textClips.forEach((tc, i) => {
@@ -407,7 +521,19 @@ export function buildExportArgs(
 
   const crf = opts.quality === 'High' ? '18' : opts.quality === 'Medium' ? '23' : '28';
   const aBitrate = opts.audioBitrate || '160k';
-  args.push('-filter_complex', filters.join(';'), '-map', '[vout]');
+  // Phase 11 (F8): the graph goes to a FILE, never inline argv. Boss's
+  // v1.0.0 export of a 3-scene project died instantly with
+  // "spawn ENAMETOOLONG": character-bake segments + transitions +
+  // drawtext push the graph past the Windows command-line limit
+  // (~32,767 chars for the whole command line; a single inline
+  // -filter_complex argument is the first thing to blow it). With
+  // -filter_complex_script the argv stays tiny no matter how complex
+  // the project gets.
+  const filterGraph = filters.join(';');
+  const filterGraphPath = path.join(tmpDir, 'filtergraph.txt');
+  fs.writeFileSync(filterGraphPath, filterGraph, 'utf8');
+  cleanup.push(filterGraphPath);
+  args.push('-filter_complex_script', filterGraphPath, '-map', '[vout]');
   if (isPngSeq) {
     // PNG image sequence: opts.outputPath is a frame PATTERN
     // (…/frame-%04d.png) prepared by the caller — one PNG per frame at
@@ -430,5 +556,5 @@ export function buildExportArgs(
       '-c:v', 'libx264', '-crf', crf, '-preset', 'medium', '-pix_fmt', 'yuv420p',
       '-c:a', 'aac', '-b:a', aBitrate, '-r', String(opts.fps), opts.outputPath);
   }
-  return { args, cleanup };
+  return { args, cleanup, filterGraph, filterGraphPath };
 }

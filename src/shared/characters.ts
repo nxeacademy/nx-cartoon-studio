@@ -75,6 +75,7 @@ export function normalizeCharacter(raw: CharacterProfile): CharacterProfile {
     cutoutAssetId: raw.cutoutAssetId ?? null,
     defaultExpressionPresetId: raw.defaultExpressionPresetId ?? null,
     defaultPosePresetId: raw.defaultPosePresetId ?? null,
+    faceAnchors: raw.faceAnchors ?? null,
     versions: raw.versions ? raw.versions.map(v => ({ ...v, snapshot: { ...v.snapshot, colorPalette: [...v.snapshot.colorPalette], expressions: [...v.snapshot.expressions], assetIds: [...v.snapshot.assetIds], views: { ...v.snapshot.views }, proportions: { ...v.snapshot.proportions }, face: { ...v.snapshot.face } } })) : [],
   };
 }

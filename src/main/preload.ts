@@ -1,7 +1,12 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 const api = {
   platform: process.platform,
+  // Phase 11: Electron 33 removed File.path — dropped OS files must be
+  // resolved through webUtils.getPathForFile in the preload (the ONLY
+  // place with access). v1.0.0 read `(file as any).path`, got undefined
+  // for every drop, and drag-and-drop import was dead on real machines.
+  getPathForFile: (file: File) => webUtils.getPathForFile(file),
   projectNew: () => ipcRenderer.invoke('project:new'),
   projectSave: (project: unknown, saveAs: boolean) => ipcRenderer.invoke('project:save', project, saveAs),
   projectOpen: () => ipcRenderer.invoke('project:open'),
@@ -9,6 +14,9 @@ const api = {
   projectRecovery: () => ipcRenderer.invoke('project:recovery'),
   projectClearRecovery: () => ipcRenderer.invoke('project:clear-recovery'),
   recentList: () => ipcRenderer.invoke('recent:list'),
+  recentRemove: (filePath: string) => ipcRenderer.invoke('recent:remove', filePath),
+  recentRename: (filePath: string, name: string) => ipcRenderer.invoke('recent:rename', filePath, name),
+  projectOpenPath: (filePath: string) => ipcRenderer.invoke('project:open-path', filePath),
   mediaPick: () => ipcRenderer.invoke('media:pick'),
   mediaImportPaths: (paths: string[]) => ipcRenderer.invoke('media:import-paths', paths),
   mediaProbe: (p: string) => ipcRenderer.invoke('media:probe', p),

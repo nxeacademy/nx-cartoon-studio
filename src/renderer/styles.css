@@ -123,3 +123,14 @@ input[type='range'].nx-range { -webkit-appearance: none; appearance: none; heigh
   background: linear-gradient(90deg, #7C3AED var(--fill, 50%), #2E2A6E var(--fill, 50%)); cursor: pointer; }
 input[type='range'].nx-range::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%;
   background: #38BDF8; border: 2px solid #E0F2FE; box-shadow: 0 0 8px rgba(56,189,248,.8); }
+
+/* Phase 11: timeline lane highlight while a pointer drag (media /
+   character card) hovers it — the drop target must be unmistakable. */
+[data-track-lane].nx-drop-hover {
+  outline: 2px solid #8B5CF6;
+  outline-offset: -2px;
+  background-color: rgba(139, 92, 246, 0.13) !important;
+}
+/* Phase 11: welcome recent-project cards */
+.nx-recent-card .nx-recent-actions { opacity: 0; transition: opacity .15s ease; }
+.nx-recent-card:hover .nx-recent-actions, .nx-recent-card:focus-within .nx-recent-actions { opacity: 1; }

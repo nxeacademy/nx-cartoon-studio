@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { Asset, CharacterProfile, Clip, ClipEffects, ClipTransition, Project, TrackKind } from '@shared/types';
+import type { Asset, CharacterProfile, Clip, ClipEffects, ClipTransition, FaceAnchors, LipSyncData, Project, TrackKind } from '@shared/types';
 import { createEmptyProject, defaultProperties, uid } from '@shared/types';
 import { History, clampTrim, groupBounds, groupMembers, moveClip, projectDuration, splitClip } from '@shared/timeline';
 import { clipEffectsOf } from '@shared/effects';
@@ -41,6 +41,9 @@ export interface ExportRuntime {
   status: 'idle' | 'rendering' | 'done' | 'error' | 'cancelled';
   progress: number; stage: string; startedAt: number | null; elapsedSec: number;
   message: string | null; outputPath: string | null;
+  /** Raw technical detail for the render log (Phase 11 F8) — the
+   * headline `message` stays plain-language. */
+  log: string | null;
   history: ExportHistoryEntry[];
 }
 
@@ -92,7 +95,7 @@ interface State {
   groupSelected(): void;
   ungroupSelected(): void;
   setClipProps(id: string, patch: Partial<Clip['properties']>, commit?: boolean): void;
-  addTransformKeyframes(clipId: string, props: Partial<Record<'x' | 'y' | 'scale' | 'rotation' | 'opacity', number>>, atTime: number): void;
+  addTransformKeyframes(clipId: string, props: Partial<Record<'x' | 'y' | 'scale' | 'rotation' | 'opacity', number>>, atTime: number, commit?: boolean): void;
   deleteKeyframe(clipId: string, keyframeId: string): void;
   exportRt: ExportRuntime;
   /* Phase 9: preview quality (per-user) + measured preview FPS. */
@@ -121,13 +124,24 @@ interface State {
   addAssets(assets: Asset[]): void;
   /* Character Studio (Phase 4) */
   addCharacter(partial?: Partial<CharacterProfile>): string;
-  updateCharacter(id: string, patch: Partial<CharacterProfile>): void;
+  updateCharacter(id: string, patch: Partial<CharacterProfile>, commit?: boolean): void;
   saveCharacterVersion(id: string, note?: string): void;
   restoreCharacterVersion(id: string, versionId: string): void;
   duplicateCharacter(id: string): void;
   deleteCharacter(id: string): void;
   addCharacterToTimeline(id: string): void;
   addClipFromAsset(asset: Asset): void;
+  /** Phase 11: drag-and-drop landing — place a clip for `asset` on a
+   * specific track at a specific time. Returns false (with a notice)
+   * when the track kind cannot hold the asset. */
+  addClipFromAssetAt(asset: Asset, trackId: string, start: number): boolean;
+  /** Phase 11: drag-and-drop landing for a Character Studio character. */
+  addCharacterToTimelineAt(id: string, trackId: string, start: number): boolean;
+  /** Phase 11: facial channel — lip-sync data on the clip itself (never
+   * pose keyframes). */
+  applyLipSync(id: string, data: LipSyncData): void;
+  clearLipSync(id: string): void;
+  setClipFaceAnchors(id: string, anchors: FaceAnchors, commit?: boolean): void;
   addTextClip(): void;
   updateClip(id: string, patch: Partial<Clip>, commit?: boolean): void;
   updateClipProps(id: string, patch: Partial<Clip['properties']>): void;
@@ -201,7 +215,7 @@ async function performExport(
     });
     if (project.settings.autoOpenFolder && r.outputPath) void bridge().shellOpenFolder(r.outputPath);
   } else {
-    set({ exportRt: { ...rt, status: 'error', progress: 0, message: r.message } });
+    set({ exportRt: { ...rt, status: 'error', progress: 0, message: r.message, log: (r as { log?: string }).log ?? rt.log } });
   }
 }
 
@@ -253,14 +267,17 @@ export const useStore = create<State>((set, get) => {
       const next = { ...p, clips: p.clips.map(c => c.id === id ? { ...c, properties: { ...c.properties, ...patch } } : c) };
       if (doCommit) commit(next); else set({ project: next, dirty: true });
     },
-    addTransformKeyframes: (clipId, props, atTime) => {
+    addTransformKeyframes: (clipId, props, atTime, doCommit = true) => {
       if (lockedGuard(clipId)) return;
       const p = get().project;
       const clip = p.clips.find(c => c.id === clipId); if (!clip) return;
       const t = Math.round(atTime * 100) / 100;
       const kept = clip.keyframes.filter(k => !(Math.abs(k.time - t) < 0.001 && ['x', 'y', 'scale', 'rotation', 'opacity'].includes(k.property) && props[k.property as keyof typeof props] !== undefined));
       const added = (Object.entries(props) as [string, number][]).map(([property, value]) => ({ id: uid(), time: t, property, value, easing: 'linear' }));
-      commit({ ...p, clips: p.clips.map(c => c.id === clipId ? { ...c, keyframes: [...kept, ...added].sort((a, b) => a.time - b.time) } : c) });
+      const next = { ...p, clips: p.clips.map(c => c.id === clipId ? { ...c, keyframes: [...kept, ...added].sort((a, b) => a.time - b.time) } : c) };
+      // Phase 11: commit=false serves live preview drags (beginHistory
+      // already captured the pre-drag snapshot — one undo step total).
+      if (doCommit) commit(next); else set({ project: next, dirty: true });
     },
     deleteKeyframe: (clipId, keyframeId) => {
       if (lockedGuard(clipId)) return;
@@ -276,7 +293,7 @@ export const useStore = create<State>((set, get) => {
     },
     previewFps: 0,
     setPreviewFps: n => { if (Math.abs(get().previewFps - n) >= 1) set({ previewFps: Math.round(n) }); },
-    exportRt: { status: 'idle', progress: 0, stage: '', startedAt: null, elapsedSec: 0, message: null, outputPath: null, history: [] },
+    exportRt: { status: 'idle', progress: 0, stage: '', startedAt: null, elapsedSec: 0, message: null, outputPath: null, log: null, history: [] },
     exportQueue: [],
     startExport: async () => {
       const s = get();
@@ -289,7 +306,7 @@ export const useStore = create<State>((set, get) => {
         if (!pick.ok || !pick.path) {
           if (!bridge().isElectron) {
             const r = await bridge().exportStart(project, {});
-            set({ exportRt: { ...get().exportRt, status: 'error', message: r.message } });
+            set({ exportRt: { ...get().exportRt, status: 'error', message: r.message, log: (r as { log?: string }).log ?? null } });
           }
           return;
         }
@@ -405,9 +422,12 @@ export const useStore = create<State>((set, get) => {
       commit({ ...get().project, characters: [...get().project.characters, c] });
       return c.id;
     },
-    updateCharacter: (id, patch) => {
+    updateCharacter: (id, patch, doCommit = true) => {
       const p = get().project;
-      commit({ ...p, characters: p.characters.map(c => c.id === id ? applyCharacterPatch(c, patch) : c) });
+      const next = { ...p, characters: p.characters.map(c => c.id === id ? applyCharacterPatch(c, patch) : c) };
+      // Phase 11: commit=false for live drags (face-anchor editor) —
+      // beginHistory at drag start keeps it one undo step.
+      if (doCommit) commit(next); else set({ project: next, dirty: true });
     },
     saveCharacterVersion: (id, note) => {
       const p = get().project;
@@ -456,6 +476,62 @@ export const useStore = create<State>((set, get) => {
       };
       commit({ ...p, clips: [...p.clips, clip] });
       set({ selectedClipId: clip.id });
+    },
+    addClipFromAssetAt: (asset, trackId, start) => {
+      const p = get().project;
+      const track = p.tracks.find(t => t.id === trackId);
+      if (!track) return false;
+      if (trackLockedGuard(track.id)) return false;
+      const clipType: Clip['type'] | null =
+        asset.kind === 'audio' ? 'audio'
+        : asset.kind === 'video' ? 'video'
+        : asset.kind === 'image' ? 'image'
+        : asset.kind === 'model' ? 'character' : null;
+      const fits = clipType === 'audio' ? track.kind === 'audio'
+        : clipType === 'character' ? track.kind === 'character'
+        : clipType ? (track.kind === 'video' || track.kind === 'character') : false;
+      if (!clipType || !fits) {
+        set({ notice: `"${asset.name}" (${asset.kind}) can't go on the ${track.name} track — drop it on a ${clipType === 'audio' ? 'audio' : clipType === 'character' ? 'character' : 'video'} track.` });
+        return false;
+      }
+      const dur = asset.duration > 0 ? asset.duration : 5;
+      const clip: Clip = {
+        id: uid(), trackId: track.id, assetId: asset.id, name: asset.name, type: clipType,
+        start: Math.max(0, start), duration: dur, in: 0, out: dur,
+        properties: defaultProperties(), keyframes: [],
+      };
+      commit({ ...p, clips: [...p.clips, clip] });
+      set({ selectedClipId: clip.id, notice: `"${asset.name}" added to ${track.name} at ${clip.start.toFixed(1)}s.` });
+      return true;
+    },
+    addCharacterToTimelineAt: (id, trackId, start) => {
+      const p = get().project;
+      const c = p.characters.find(x => x.id === id);
+      const track = p.tracks.find(t => t.id === trackId);
+      if (!c || !track) return false;
+      if (track.kind !== 'character') { set({ notice: `"${c.name}" is a character — drop it on the Character track.` }); return false; }
+      if (trackLockedGuard(track.id)) return false;
+      const clip = buildCharacterClip(normalizeCharacter(c), track.id, Math.max(0, start), 4);
+      if (!clip) { set({ notice: `"${c.name}" has no image yet — add a reference/front view in Character Studio first.` }); return false; }
+      commit({ ...p, clips: [...p.clips, clip] });
+      set({ selectedClipId: clip.id, sidePanelTab: 'animate', notice: `"${c.name}" added to the Character track at ${clip.start.toFixed(1)}s — animate it from the Animation side panel.` });
+      return true;
+    },
+    applyLipSync: (id, data) => {
+      if (lockedGuard(id)) return;
+      const p = get().project;
+      commit({ ...p, clips: p.clips.map(c => c.id === id ? { ...c, lipSync: data } : c) });
+    },
+    clearLipSync: id => {
+      if (lockedGuard(id)) return;
+      const p = get().project;
+      commit({ ...p, clips: p.clips.map(c => c.id === id ? { ...c, lipSync: null } : c) });
+    },
+    setClipFaceAnchors: (id, anchors, doCommit = true) => {
+      if (lockedGuard(id)) return;
+      const p = get().project;
+      const next = { ...p, clips: p.clips.map(c => c.id === id ? { ...c, faceAnchors: anchors } : c) };
+      if (doCommit) commit(next); else set({ project: next, dirty: true });
     },
     addTextClip: () => {
       const p = get().project;
@@ -745,6 +821,12 @@ if (typeof window !== 'undefined') {
       useStore.setState({ exportRt: { ...rt, progress: p.percent, stage: p.stage || rt.stage } });
     }
   });
+}
+
+// Phase 11: QA handle — the Electron/web verification harnesses drive and
+// assert against the real store instead of scraping pixels for state.
+if (typeof window !== 'undefined') {
+  (window as unknown as { __nxStore?: typeof useStore }).__nxStore = useStore;
 }
 
 // Autosave recovery every 30s when dirty

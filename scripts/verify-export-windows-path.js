@@ -41,8 +41,8 @@ project.clips = [
   { id: 'c4', trackId: 'track-text', assetId: null, name: 'title', type: 'text', start: 1, duration: 3, in: 0, out: 3, properties: defaultProperties({ text: 'Windows Path OK' }), keyframes: [] },
 ];
 
-const { args } = buildExportArgs(project, { format: 'MP4', width: 1280, height: 720, fps: 30, quality: 'High', outputPath: output }, colonTmp);
-const graph = args[args.indexOf('-filter_complex') + 1];
+const { args, filterGraph } = buildExportArgs(project, { format: 'MP4', width: 1280, height: 720, fps: 30, quality: 'High', outputPath: output }, colonTmp);
+const graph = filterGraph;
 console.log('textfile arg:', graph.match(/textfile='[^']*'/)?.[0]);
 if (!graph.includes('C\\:/')) { console.error('FAIL: drive colon not escaped in graph'); process.exit(1); }
 

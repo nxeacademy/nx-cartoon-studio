@@ -44,8 +44,8 @@ function asset(partial: Partial<Asset>): Asset {
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-p8-'));
 const OPTS = { format: 'MP4', width: 640, height: 360, fps: 30, quality: 'High', outputPath: '/tmp/out.mp4' };
 function graph(p: Project): string {
-  const { args } = buildExportArgs(p, OPTS, tmp, () => true);
-  return args[args.indexOf('-filter_complex') + 1];
+  const { args, filterGraph } = buildExportArgs(p, OPTS, tmp, () => true);
+  return filterGraph;
 }
 
 /* ---------------- effects model ---------------- */
@@ -191,8 +191,8 @@ describe('Phase 8 export graph — audio mixing', () => {
   });
   it('no audio clips still falls back to the silent track', () => {
     const p = createEmptyProject();
-    const { args } = buildExportArgs(p, OPTS, tmp, () => true);
-    expect(args.join(' ')).toContain('anullsrc');
+    const { args, filterGraph } = buildExportArgs(p, OPTS, tmp, () => true);
+    expect((args.join(' ') + ' ' + filterGraph)).toContain('anullsrc');
   });
 });
 

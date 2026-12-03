@@ -62,6 +62,20 @@ export interface ClipTransition {
 
 export interface Keyframe { id: string; time: number; property: string; value: number; easing: string; }
 
+/** Phase 11: one face anchor — centre + width as fractions (0..1) of the
+ * character sprite box. Height derives from width via the overlay aspect. */
+export interface FaceAnchor { x: number; y: number; size: number }
+export interface FaceAnchors { mouth: FaceAnchor; eyeL: FaceAnchor; eyeR: FaceAnchor }
+
+/** Phase 11: lip-sync lives on its own FACIAL CHANNEL (a clip-local viseme
+ * timeline), never as pose keyframes — applying lip-sync can no longer move
+ * rig joints or flood the keyframe chart. Times are clip-local seconds. */
+export interface LipSyncData {
+  dialogue: string;
+  duration: number;
+  visemeTimeline: { time: number; viseme: string }[];
+}
+
 export interface Clip {
   id: string; trackId: string; assetId: string | null; name: string; type: ClipType;
   start: number; duration: number; in: number; out: number;
@@ -79,6 +93,12 @@ export interface Clip {
   /** Phase 8: compound/group id — clips sharing a groupId move, trim
    * (block edges) and delete as one unit. Absent/null = ungrouped. */
   groupId?: string | null;
+  /** Phase 11: facial channel — viseme timeline rendered as a mouth overlay
+   * on the character's face in preview AND export (see shared/facial.ts). */
+  lipSync?: LipSyncData | null;
+  /** Phase 11: per-clip face anchor override. Absent = the character
+   * profile's anchors, else rig-suggested defaults. */
+  faceAnchors?: FaceAnchors | null;
 }
 
 export interface Track {
@@ -158,6 +178,9 @@ export interface CharacterProfile {
   defaultExpressionPresetId?: string | null;
   defaultPosePresetId?: string | null;
   versions?: CharacterVersion[];
+  /** Phase 11: face anchors (fractions of the sprite box) so mouth/eyelid
+   * overlays land on this character's face in every clip. */
+  faceAnchors?: FaceAnchors | null;
 }
 
 export interface ProjectSettings {
@@ -329,7 +352,13 @@ export interface Project {
   documentary?: DocumentarySession | null;
 }
 
-export interface RecentProject { id: string; name: string; filePath: string; updatedAt: string; }
+export interface RecentProject {
+  id: string; name: string; filePath: string; updatedAt: string;
+  /** Phase 11: welcome-screen card data — project length + a thumbnail
+   * (real file path to an image asset inside the project, when one exists). */
+  durationSec?: number;
+  thumbnailPath?: string | null;
+}
 
 export interface ProbeResult { duration: number; width: number; height: number; hasAudio: boolean; hasVideo: boolean; format: string; }
 

@@ -72,6 +72,13 @@ export function createSampleProject(): Project {
         defaultExpressionPresetId: 'expr-happy', defaultPosePresetId: 'walking',
         views: { front: 'sample-boy', side: null, back: null, threeQuarter: null },
         primaryAssetId: 'sample-boy', assetIds: ['sample-boy'],
+        // Phase 11: anchors fitted to the actual bust-portrait art, so
+        // lip-sync/blink land on Rafi's face out of the box.
+        faceAnchors: {
+          mouth: { x: 0.51, y: 0.655, size: 0.17 },
+          eyeL: { x: 0.44, y: 0.47, size: 0.1 },
+          eyeR: { x: 0.585, y: 0.47, size: 0.1 },
+        },
       }),
       createCharacterProfile({
         id: 'sample-char-girl', name: 'Mitu',
@@ -85,6 +92,11 @@ export function createSampleProject(): Project {
         defaultExpressionPresetId: 'expr-talking', defaultPosePresetId: 'idle',
         views: { front: 'sample-girl', side: null, back: null, threeQuarter: null },
         primaryAssetId: 'sample-girl', assetIds: ['sample-girl'],
+        faceAnchors: {
+          mouth: { x: 0.5, y: 0.475, size: 0.13 },
+          eyeL: { x: 0.435, y: 0.395, size: 0.095 },
+          eyeR: { x: 0.565, y: 0.395, size: 0.095 },
+        },
       }),
     ],
     settings: { aspectRatio: '16:9', resolutionLabel: '1080p', exportFormat: 'MP4', exportQuality: 'High', autoOpenFolder: true },

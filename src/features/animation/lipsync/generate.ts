@@ -14,6 +14,8 @@ export interface LipSyncOptions {
 }
 
 export interface LipSyncResult {
+  /** Phase 11: the source dialogue (stored on the clip's facial channel). */
+  dialogue: string;
   /** Editable mouth keyframe tracks: mouth.scaleY, mouth.scaleX, mouth.round (+ jaw.y). */
   tracks: PropertyTrack[];
   /** Which viseme sits at which time — handy for UI labels/manual correction. */
@@ -88,7 +90,7 @@ export function generateLipSync(
   const dictionaryWords = [...new Set(
     units.filter((u) => u.kind === 'viseme' && u.dict).map((u) => (u as { source: string }).source),
   )];
-  return { tracks, visemeTimeline, duration, units, dictionaryWords };
+  return { dialogue: dialogueText, tracks, visemeTimeline, duration, units, dictionaryWords };
 }
 
 export interface AmplitudeOptions {

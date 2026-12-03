@@ -3,7 +3,7 @@
  *
  * Renders two projects through the SHIPPED export graph builder
  * (dist/main/exportGraph.js) and proves with PIXELS, not log lines:
- *  1. A character with x keyframes (−0 → +300 over 6 s) is at the
+ *  1. A character with x keyframes (0 → +220 over 6 s) is at the
  *     expected left position early and the expected right position
  *     late (red-pixel centroid of extracted frames).
  *  2. A second, static character sits at its preview position, and
@@ -21,6 +21,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { buildExportArgs } = require('../dist/main/exportGraph.js');
 const { createEmptyProject, defaultProperties } = require('../dist/shared/types.js');
+const { characterLeftPct } = require('../dist/shared/timeline.js');
 
 const W = 640, H = 360;
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-phase9-'));
@@ -76,11 +77,11 @@ p1.clips = [
   { id: 'bgc', trackId: 'track-video', assetId: 'bg', name: 'bg', type: 'image', start: 0, duration: 6, in: 0, out: 6, properties: defaultProperties(), keyframes: [] },
   {
     id: 'mover', trackId: 'track-character', assetId: 'red', name: 'Mover', type: 'character', start: 0, duration: 6, in: 0, out: 6,
-    properties: defaultProperties(), keyframes: [kf(0, 'x', 0), kf(6, 'x', 300)],
+    properties: defaultProperties(), keyframes: [kf(0, 'x', 0), kf(6, 'x', 220)],
   },
   {
     id: 'fader', trackId: 'track-character', assetId: 'green', name: 'Fader', type: 'character', start: 1, duration: 4, in: 0, out: 4,
-    properties: defaultProperties({ x: 350, y: -150 }), keyframes: [kf(1, 'opacity', 1), kf(5, 'opacity', 0.2)],
+    properties: defaultProperties({ x: 222, y: -150 }), keyframes: [kf(1, 'opacity', 1), kf(5, 'opacity', 0.2)],
   },
 ];
 const out1 = path.join(outDir, 'phase9-character-bake.mp4');
@@ -90,12 +91,16 @@ check('bake render: duration ≈ 6 s', dur1 > 5.7 && dur1 < 6.4, `${dur1.toFixed
 check('bake render: video + audio streams', probe1.streams.some(s => s.codec_type === 'video') && probe1.streams.some(s => s.codec_type === 'audio'), probe1.streams.map(s => s.codec_type).join(','));
 
 // Expected geometry (preview math at project = export resolution):
-// dispH = 0.46*360 = 165.6; mover cx(t) = 640*0.18 + x(t); x(t) = 50*t.
+// dispH = dispW = 0.46*360 = 165.6 (square assets); the slot's LEFT
+// edge is 640*slot and the CENTRE is left + dispW/2 (the preview
+// convention — Phase 11 parity fix); mover cx(t) = centre + x(t),
+// x(t) = 220*t/6. The 220 range keeps the sprite fully in frame.
+const moverBase = 640 * (characterLeftPct({ id: 'mover', characterId: null }) / 100) + (0.46 * 360) / 2;
 const early = redCentroidX(frameAt(out1, 0.75));
 const late = redCentroidX(frameAt(out1, 5.25));
 check('mover present early', early.n > 500, `${early.n} red px`);
-check('mover early position ≈ x 153', Math.abs(early.cx - 152.7) <= 25, `centroid ${early.cx.toFixed(1)}`);
-check('mover late position ≈ x 378', Math.abs(late.cx - 377.7) <= 25, `centroid ${late.cx.toFixed(1)}`);
+check('mover early position ≈ centre + 27.5', Math.abs(early.cx - (moverBase + 27.5)) <= 25, `centroid ${early.cx.toFixed(1)} vs ${(moverBase + 27.5).toFixed(1)}`);
+check('mover late position ≈ centre + 192.5', Math.abs(late.cx - (moverBase + 192.5)) <= 25, `centroid ${late.cx.toFixed(1)} vs ${(moverBase + 192.5).toFixed(1)}`);
 check('mover actually moved right', late.cx - early.cx > 150, `Δ ${(late.cx - early.cx).toFixed(1)} px`);
 
 const fEarly = frameAt(out1, 2.0);
@@ -127,9 +132,11 @@ p2.clips = [
 const out2 = path.join(outDir, 'phase9-rotation.mp4');
 render(p2, out2);
 const rf = frameAt(out2, 1.0);
-// Centre ≈ (115, 263). +90° clockwise (preview) puts the red LEFT half on TOP.
-const above = px(rf, 115, 223);
-const below = px(rf, 115, 303);
+// Centre ≈ (slot-left + dispW/2, 263) with the identity slot for 'rot'.
+// +90° clockwise (preview) puts the red LEFT half on TOP.
+const rotCx = Math.round(640 * (characterLeftPct({ id: 'rot', characterId: null }) / 100) + (0.46 * 360) / 2);
+const above = px(rf, rotCx, 223);
+const below = px(rf, rotCx, 303);
 check('rotation +90°: red half on top (clockwise, like the preview)', above[0] > 150 && above[2] < 90, `above rgb(${above.join(',')})`);
 check('rotation +90°: blue half at bottom', below[2] > 120 && below[0] < 90, `below rgb(${below.join(',')})`);
 

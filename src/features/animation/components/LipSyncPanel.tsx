@@ -1,8 +1,50 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PropertyTrack } from '../types';
 import { generateBlinkTracks } from '../blink';
 import { generateLipSync, type LipSyncResult } from '../lipsync/generate';
 import { VISEMES, type VisemeId } from '../lipsync/visemes';
+
+/**
+ * Phase 11: LIVE mouth preview — plays the generated viseme timeline in a
+ * loop so the user SEES the mouth moving before/after applying. v1.0.0's
+ * panel only listed keyframe counts; the apply was a silent no-op on the
+ * actual character. This preview uses the same viseme-at-time rule as the
+ * character overlay (last entry at or before t).
+ */
+export function LiveMouthPreview({ result }: { result: LipSyncResult }) {
+  const [t, setT] = useState(0);
+  const rafRef = useRef(0);
+  useEffect(() => {
+    const started = performance.now();
+    const loop = (now: number) => {
+      setT(((now - started) / 1000) % Math.max(0.1, result.duration));
+      rafRef.current = requestAnimationFrame(loop);
+    };
+    rafRef.current = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(rafRef.current);
+  }, [result]);
+  let current: VisemeId | 'pause' = 'rest';
+  for (const v of result.visemeTimeline) {
+    if (v.time <= t) current = v.viseme;
+    else break;
+  }
+  return (
+    <div data-testid="lipsync-live-preview" style={{ marginTop: 10, display: 'flex', gap: 12, alignItems: 'center', background: '#10122B', border: '1px solid #2B2F5C', borderRadius: 10, padding: '10px 12px' }}>
+      <div style={{ background: 'radial-gradient(circle at 50% 38%, #2A2160, #141736)', borderRadius: 10, padding: '8px 14px' }}>
+        <MouthGlyph viseme={current} size={92} />
+      </div>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 12.5, fontWeight: 700 }}>Live mouth preview — {current === 'pause' ? 'pause (mouth closed)' : `viseme ${current}`}</div>
+        <div style={{ fontSize: 11.5, opacity: 0.85, marginTop: 3, lineHeight: 1.45 }}>
+          This is exactly what plays on the character's face in the preview and in exports. If the mouth sits in the wrong place, adjust it under <b>Face anchors</b> for the clip.
+        </div>
+        <div style={{ height: 5, borderRadius: 3, background: '#23265A', marginTop: 8, overflow: 'hidden' }}>
+          <div style={{ height: '100%', width: `${(t / Math.max(0.1, result.duration)) * 100}%`, background: 'linear-gradient(90deg,#7C3AED,#38BDF8)' }} />
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /** Tiny mouth glyph drawn from a viseme's shape values (open/width/round). */
 export function MouthGlyph({ viseme, size = 30 }: { viseme: VisemeId | 'pause'; size?: number }) {
@@ -104,9 +146,10 @@ export function LipSyncPanel({ onGenerate, defaultDuration = 3 }: LipSyncPanelPr
       {last && (
         <>
           <div style={{ fontSize: 12, marginTop: 10, opacity: 0.9 }}>
-            {last.units.length} units → {last.tracks.reduce((n, t) => n + t.keyframes.length, 0)} editable keyframes.
+            {last.units.length} units → {last.visemeTimeline.length} mouth shapes on the clip's facial channel (pose keyframes are never touched by lip-sync).
             {last.dictionaryWords.length > 0 && <> {last.dictionaryWords.length} word(s) matched the pronunciation dictionary.</>}
           </div>
+          <LiveMouthPreview result={last} />
           <VisemeTrackStrip result={last} />
         </>
       )}
@@ -154,7 +197,7 @@ export function BlinkPanel({ onGenerate, defaultDuration = 10 }: BlinkPanelProps
         </label>
         <button onClick={run} style={btnStyle}>Generate blinks</button>
       </div>
-      {count !== null && <div style={{ fontSize: 12, marginTop: 8 }}>{count} blinks generated as editable eyelid keyframes.</div>}
+      {count !== null && <div style={{ fontSize: 12, marginTop: 8 }}>{count} blinks generated as editable eyelid keyframes — press Play in the preview and watch the eyelids close on the character's face.</div>}
     </div>
   );
 }

@@ -433,6 +433,33 @@ app.whenReady().then(() => {
     })();
     return { ok: true };
   });
+  // Phase 7: AI Director stage generation. Runs ONE chat completion on the
+  // given task's Phase 6 config through the shared core and returns the raw
+  // reply text — the renderer's shared director module owns prompting,
+  // JSON validation and the repair retry, so desktop and web shim behave
+  // identically. No key → honest blocked message; errors are the real ones.
+  ipcMain.handle('ai:director-generate', async (_e, task: AiTaskId, messages: { role: string; content: string }[]) => {
+    const s = loadAiSettings(); const key = getApiKey();
+    const taskId: AiTaskId = (['story', 'script', 'storyboard', 'character', 'scene', 'animation', 'vision', 'dialogue', 'translation', 'autoEdit'] as const).includes(task) ? task : 'story';
+    const cfg = resolveTaskConfig(s, taskId);
+    if (!key) return { ok: false, message: 'NVIDIA AI is not configured. Add an API key in NVIDIA Settings and test the connection first.' };
+    if (!Array.isArray(messages) || !messages.length) return { ok: false, message: 'No prompt messages were provided.' };
+    const started = Date.now();
+    const lastUser = [...messages].reverse().find(m => m.role === 'user');
+    const promptSummary = summarizePrompt(lastUser?.content || `Director stage: ${taskId}`);
+    try {
+      const out = await runChatCompletion({
+        baseUrl: s.baseUrl, apiKey: key, config: cfg,
+        messages: messages.map(m => ({ role: (m.role === 'assistant' ? 'assistant' : m.role === 'system' ? 'system' : 'user') as 'system' | 'user' | 'assistant', content: String(m.content || '') })),
+        timeoutMs: s.timeoutMs, retries: s.retries,
+      });
+      recordHistory({ task: taskId, model: cfg.model, promptSummary, status: 'ok', latencyMs: Date.now() - started, usage: out.usage });
+      return { ok: true, text: out.text };
+    } catch (e) {
+      recordHistory({ task: taskId, model: cfg.model, promptSummary, status: 'error', latencyMs: Date.now() - started, error: (e as Error).message });
+      return { ok: false, message: `Request failed: ${(e as Error).message}` };
+    }
+  });
   ipcMain.handle('ai:get-history', () => loadHistory());
   ipcMain.handle('ai:clear-history', () => { writeJson(historyFile(), []); return []; });
 

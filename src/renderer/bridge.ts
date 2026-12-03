@@ -1,7 +1,7 @@
 import type { AiHistoryEntry, AiSettings, AiTokenUsage, Asset, Project, RecentProject } from '@shared/types';
 import {
   appendHistory, fetchWithPolicy, makeHistoryEntry, normalizeAiSettings,
-  parseModelsList, resolveTaskConfig, runChatCompletion, type AiTaskId,
+  parseModelsList, resolveTaskConfig, runChatCompletion, type AiTaskId, type ChatMessage,
 } from '@shared/ai';
 
 export interface AiChatResult { ok: boolean; message?: string; text?: string; usage?: AiTokenUsage; stopped?: boolean }
@@ -27,6 +27,9 @@ export interface NxBridge {
   aiSaveSettings(s: Partial<AiSettings>, key?: string): Promise<AiSettings>;
   aiTest(): Promise<{ ok: boolean; message: string; at: string }>;
   aiGeneratePlan(idea: string, style: string): Promise<{ ok: boolean; message?: string; plan?: { title: string; scenes: { name: string; durationSec: number; dialogue: string; description: string }[] } }>;
+  /** Phase 7: one Director stage generation on the task's config; returns
+   * the model's raw reply text (validation lives in shared/director.ts). */
+  aiDirectorGenerate(task: AiTaskId, messages: ChatMessage[]): Promise<{ ok: boolean; message?: string; text?: string }>;
   aiListModels(): Promise<{ ok: boolean; message?: string; models?: string[]; at: string }>;
   aiChatStream(req: { task: AiTaskId; prompt: string }, onDelta: (d: string) => void): AiChatHandle;
   aiGetHistory(): Promise<AiHistoryEntry[]>;
@@ -195,6 +198,27 @@ function webBridge(): NxBridge {
     async aiGetHistory() { return webHistory(); },
     async aiClearHistory() { localStorage.removeItem(LS_HISTORY); return []; },
     async aiGeneratePlan() { return { ok: false, message: 'AI plan generation runs in the desktop app (key is stored securely there). In browser preview, use Test Connection only.' }; },
+    async aiDirectorGenerate(task, messages) {
+      // Web shim: run the SAME shared core the desktop main process runs,
+      // with the session key — used by the QA harness against a local mock
+      // endpoint. No key → honest blocked message, nothing fabricated.
+      const s = await this.aiGetSettings(); const key = sessionStorage.getItem('nx-key');
+      const cfg = resolveTaskConfig(s, task);
+      if (!key) return { ok: false, message: 'NVIDIA AI is not configured. Add an API key in NVIDIA Settings first.' };
+      const started = Date.now();
+      const lastUser = [...messages].reverse().find(m => m.role === 'user');
+      try {
+        const out = await runChatCompletion({
+          baseUrl: s.baseUrl, apiKey: key, config: cfg, messages,
+          timeoutMs: s.timeoutMs, retries: s.retries,
+        });
+        webRecordHistory({ task, model: cfg.model, promptSummary: lastUser?.content || `Director stage: ${task}`, status: 'ok', latencyMs: Date.now() - started, usage: out.usage });
+        return { ok: true, text: out.text };
+      } catch (e) {
+        webRecordHistory({ task, model: cfg.model, promptSummary: lastUser?.content || `Director stage: ${task}`, status: 'error', latencyMs: Date.now() - started, error: (e as Error).message });
+        return { ok: false, message: `Request failed: ${(e as Error).message}` };
+      }
+    },
     async exportPickOutput() { return { ok: false }; },
     async exportStart() { return { ok: false, message: 'FFmpeg export requires the NX Cartoon Studio desktop app. The render pipeline is verified by the automated sample-export test (see README).' }; },
     async exportCancel() { return { ok: false, message: 'No export running' }; },
@@ -225,6 +249,7 @@ export function bridge(): NxBridge {
     aiSaveSettings: (s, k) => call('aiSaveSettings', s, k),
     aiTest: () => call('aiTest'),
     aiGeneratePlan: (i, s) => call('aiGeneratePlan', i, s),
+    aiDirectorGenerate: (t, m) => call('aiDirectorGenerate', t, m),
     aiListModels: () => call('aiListModels'),
     aiChatStream: (req, onDelta) => {
       const requestId = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);

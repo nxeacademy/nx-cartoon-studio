@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createEmptyProject, defaultProperties, type Clip } from '../src/shared/types';
 import { buildExportArgs, escapeFilterPath } from '../src/main/exportGraph';
+import { makeBackgroundPlaceholder } from '../src/shared/placeholderArt';
 
 function clip(partial: Partial<Clip>): Clip {
   return { id: 'x', trackId: 'track-video', assetId: null, name: 'c', type: 'video', start: 0, duration: 3, in: 0, out: 3, properties: defaultProperties(), keyframes: [], ...partial };
@@ -31,6 +32,21 @@ describe('buildExportArgs', () => {
     expect(joined).toContain('libx264');
     expect(joined).toContain('aac');
     expect(args[args.length - 1]).toBe('/tmp/out.mp4');
+  });
+  it('materialises data-URI placeholder image assets to real temp files (Phase 7)', () => {
+    const p = createEmptyProject();
+    const { dataUri } = makeBackgroundPlaceholder('A river bank');
+    p.assets = [
+      { id: 'ph1', name: 'Placeholder background — River.png', kind: 'image', sourcePath: dataUri, storedPath: '', duration: 4, width: 480, height: 270, sizeBytes: 0, thumbnail: null, mime: 'png' },
+    ];
+    p.clips = [clip({ id: 'd1', assetId: 'ph1', type: 'image', duration: 4, out: 4 })];
+    const { args, cleanup } = buildExportArgs(p, { format: 'MP4', width: 1280, height: 720, fps: 30, quality: 'High', outputPath: '/tmp/out.mp4' }, tmp, fs.existsSync);
+    const materialised = path.join(tmp, 'asset-ph1.png');
+    expect(args).toContain(materialised); // ffmpeg input is the decoded file…
+    expect(fs.existsSync(materialised)).toBe(true); // …which really exists
+    expect(fs.readFileSync(materialised).subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4E, 0x47]));
+    expect(cleanup).toContain(materialised);
+    expect(args.join(' ')).toContain('concat=n=1');
   });
   it('MOV uses libx264 + aac with faststart', () => {
     const p = createEmptyProject();

@@ -106,10 +106,107 @@ export interface ProjectSettings {
   exportAudioBitrate?: string;
 }
 
+/* ---------------- AI Director (Phase 7) ----------------
+ * The Director session is the staged pipeline state (idea → story →
+ * screenplay → characters → storyboard → built timeline). It lives INSIDE
+ * the project as an extension field of project.json in the .nxcs file, so
+ * save/open restores the pipeline exactly where the user left it. Every
+ * stage's data is structured and user-editable; nothing here is a rendered
+ * blob. The logic (validation, prompts, timeline building) lives in
+ * src/shared/director.ts. */
+
+export type DirectorStageId = 'story' | 'screenplay' | 'characters' | 'storyboard';
+
+export interface DirectorStory {
+  title: string;
+  logline: string;
+  synopsis: string;
+}
+
+export interface DirectorDialogueLine {
+  character: string;
+  line: string;
+}
+
+export interface DirectorScreenplayScene {
+  id: string;
+  heading: string;
+  action: string;
+  dialogue: DirectorDialogueLine[];
+}
+
+export interface DirectorCharacterProposal {
+  id: string;
+  name: string;
+  description: string;
+  clothing: string;
+  personality: string;
+  /** Hex colours (#RRGGBB) proposed for the character's palette. */
+  colors: string[];
+  /** Animation preset ids (must exist in the preset library to be used). */
+  expressionPresetId: string;
+  posePresetId: string;
+  /** Character Studio profile id once the Characters stage is approved
+   * and the profile has been created in project.characters. */
+  profileId: string | null;
+}
+
+export interface DirectorScene {
+  id: string;
+  name: string;
+  backgroundDescription: string;
+  /** Character NAMES (matching DirectorCharacterProposal.name). */
+  characterNames: string[];
+  action: string;
+  /** One dialogue line per entry, "Name: line" or plain narration text. */
+  dialogue: string[];
+  durationSec: number;
+  /** Animation preset id or name proposed for the scene's first character
+   * clip; applied only when it resolves to a real preset. '' = none. */
+  animationPreset: string;
+  /** True once the user has hand-edited this scene after generation —
+   * regeneration then produces a proposal instead of overwriting. */
+  modified: boolean;
+  /** Clip ids this scene produced at the last timeline build/rebuild. */
+  builtClipIds: string[];
+  /** A regenerated alternative waiting for the user's Replace/Keep call. */
+  proposal: DirectorSceneProposal | null;
+}
+
+/** The replaceable payload of a DirectorScene (what regeneration returns). */
+export interface DirectorSceneProposal {
+  name: string;
+  backgroundDescription: string;
+  characterNames: string[];
+  action: string;
+  dialogue: string[];
+  durationSec: number;
+  animationPreset: string;
+}
+
+export interface DirectorSession {
+  idea: string;
+  style: string;
+  /** 'English' | 'Bangla' | 'Mixed (Bangla + English)' */
+  language: string;
+  story: DirectorStory | null;
+  screenplay: DirectorScreenplayScene[] | null;
+  characters: DirectorCharacterProposal[] | null;
+  scenes: DirectorScene[] | null;
+  /** Stage approvals keyed by DirectorStageId. */
+  approvals: Partial<Record<DirectorStageId, boolean>>;
+  /** Set when Build Timeline has run at least once. */
+  builtAt: string | null;
+  updatedAt: string;
+}
+
 export interface Project {
   id: string; name: string; width: number; height: number; fps: number;
   tracks: Track[]; clips: Clip[]; assets: Asset[]; characters: CharacterProfile[];
   settings: ProjectSettings; createdAt: string; updatedAt: string; filePath: string | null;
+  /** AI Director pipeline session (Phase 7) — extension field persisted in
+   * project.json inside the .nxcs file. Absent/null in pre-Phase-7 files. */
+  director?: DirectorSession | null;
 }
 
 export interface RecentProject { id: string; name: string; filePath: string; updatedAt: string; }

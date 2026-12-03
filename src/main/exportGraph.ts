@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { Project, ExportOptions } from '../shared/types';
+import type { Asset, Project, ExportOptions } from '../shared/types';
 
 /**
  * Escape a filesystem path for use as an FFmpeg filter option value.
@@ -36,9 +36,40 @@ export function buildExportArgs(
   fileExists: (p: string) => boolean = fs.existsSync,
 ): { args: string[]; cleanup: string[] } {
   const byId = new Map(project.assets.map(a => [a.id, a]));
+  const cleanup: string[] = [];
+  // Phase 7: Director placeholder assets live in the project as data URIs
+  // (self-contained in project.json). FFmpeg needs real files, so decode
+  // them into tmpDir once per export (and clean up afterwards). A data URI
+  // that fails to decode resolves to itself and fails the exists() check —
+  // the clip is skipped, never faked.
+  const resolved = new Map<string, string>();
+  const pathOf = (asset: Asset): string => {
+    const hit = resolved.get(asset.id);
+    if (hit !== undefined) return hit;
+    let p = asset.sourcePath;
+    if (p.startsWith('data:')) {
+      const m = p.match(/^data:([^;,]+)?(;base64)?,([\s\S]*)$/);
+      if (m) {
+        const mime = m[1] || '';
+        const ext = mime.includes('png') ? 'png' : mime.includes('jpeg') ? 'jpg' : mime.includes('svg') ? 'svg' : 'bin';
+        const dest = path.join(tmpDir, `asset-${asset.id}.${ext}`);
+        try {
+          fs.writeFileSync(dest, m[2] ? Buffer.from(m[3], 'base64') : Buffer.from(decodeURIComponent(m[3]), 'utf8'));
+          cleanup.push(dest);
+          p = dest;
+        } catch { /* leave p as the data URI — exists() will reject it */ }
+      }
+    }
+    resolved.set(asset.id, p);
+    return p;
+  };
+  const exists = (asset: Asset): boolean => {
+    const p = pathOf(asset);
+    return p.startsWith('data:') ? false : fileExists(p);
+  };
   const videoTrackIds = new Set(project.tracks.filter(t => t.kind === 'video' || t.kind === 'character').map(t => t.id));
   const videoClips = project.clips
-    .filter(c => videoTrackIds.has(c.trackId) && (c.type === 'video' || c.type === 'image') && c.assetId && byId.get(c.assetId!) && fileExists(byId.get(c.assetId!)!.sourcePath))
+    .filter(c => videoTrackIds.has(c.trackId) && (c.type === 'video' || c.type === 'image') && c.assetId && byId.get(c.assetId!) && exists(byId.get(c.assetId!)!))
     .sort((a, b) => a.start - b.start);
   const audioTrackIds = new Set(project.tracks.filter(t => t.kind === 'audio').map(t => t.id));
   const audioClips = project.clips.filter(c => audioTrackIds.has(c.trackId) && c.type === 'audio').sort((a, b) => a.start - b.start);
@@ -47,15 +78,14 @@ export function buildExportArgs(
   const W = opts.width, H = opts.height;
   const args: string[] = ['-y'];
   const filters: string[] = [];
-  const cleanup: string[] = [];
 
   if (videoClips.length === 0) {
     args.push('-f', 'lavfi', '-i', `color=c=0x141038:s=${W}x${H}:r=${opts.fps}:d=${totalDur}`);
   } else {
     videoClips.forEach((clip, i) => {
       const asset = byId.get(clip.assetId!)!;
-      if (clip.type === 'image') args.push('-loop', '1', '-t', String(clip.duration), '-i', asset.sourcePath);
-      else args.push('-ss', String(clip.in), '-t', String(clip.duration), '-i', asset.sourcePath);
+      if (clip.type === 'image') args.push('-loop', '1', '-t', String(clip.duration), '-i', pathOf(asset));
+      else args.push('-ss', String(clip.in), '-t', String(clip.duration), '-i', pathOf(asset));
       filters.push(`[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${opts.fps},format=yuv420p[v${i}]`);
     });
     const labels = videoClips.map((_, i) => `[v${i}]`).join('');
@@ -86,9 +116,9 @@ export function buildExportArgs(
   const firstAudio = isGif ? undefined : audioClips[0];
   if (firstAudio) {
     const asset = firstAudio.assetId ? byId.get(firstAudio.assetId) : undefined;
-    if (asset && fileExists(asset.sourcePath)) {
+    if (asset && exists(asset)) {
       const idx = videoClips.length === 0 ? 1 : videoClips.length;
-      args.push('-i', asset.sourcePath);
+      args.push('-i', pathOf(asset));
       filters.push(`[${idx}:a]atrim=start=${num(firstAudio.in, 0)}:end=${num(firstAudio.in, 0) + num(firstAudio.duration, 0)},asetpts=PTS-STARTPTS,volume=${num(firstAudio.properties.volume, 1)}[aout]`);
       aLabel = '[aout]';
     }

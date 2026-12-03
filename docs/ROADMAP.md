@@ -207,8 +207,82 @@ its 138 tests are folded into the root `npm test` (154 total, all passing).
       totals/entries), qa5 regression all-pass, export verifiers green,
       4 new screenshots reviewed — two consecutive clean cycles.
 
-## Phase 7 — Auto Edit (full) ⬜
-Scene-duration planning, asset auto-assignment, camera moves, music/SFX placement.
+## Phase 7 — AI Director + Auto Edit ✅ (v0.7.0, 2026-12-03)
+- [x] **Staged pipeline** (`src/shared/director.ts` + `src/renderer/AiDirector.tsx`):
+      Idea (text + style + language incl. Bangla) → Story → Screenplay →
+      Characters → Storyboard → Build Timeline. Each stage runs on its
+      matching Phase 6 task config (Story→story, Screenplay→script,
+      Characters→character, Storyboard→storyboard; per-scene regeneration
+      → scene) via a new transport, `ai:director-generate` (Electron main +
+      web shim run the same shared core). Every stage renders as EDITABLE
+      structured data (inputs/cards/tables, not blobs) with
+      Approve & continue gating; regenerating a stage clears downstream
+      stages (they were derived from it); a manual edit un-approves only
+      that stage, and only when values actually changed.
+- [x] **Structured parsing with repair**: prompts demand exact JSON shapes;
+      replies are extracted (fences/prose tolerant), repaired (trailing
+      commas, smart quotes) and schema-validated per stage. A validation
+      failure triggers ONE repair retry that shows the model its error; a
+      second failure surfaces a clear error. Nothing is fabricated — with
+      no API key the whole pipeline is honestly blocked.
+- [x] **Build Timeline**: from the approved storyboard — per scene a
+      background clip (keyword-matched project asset, else a LOCALLY
+      GENERATED placeholder scene card from `src/shared/placeholderArt.ts`,
+      always named "Placeholder background — …"), one character clip per
+      present character linked via Clip.characterId to its Character
+      Studio profile (profiles are created when the Characters stage is
+      approved; artless characters get a labelled placeholder stand-in),
+      one text clip per dialogue line splitting the scene duration, and
+      the scene's animation preset applied as keyframes when it resolves
+      to a real preset (unresolvable presets are reported as skipped).
+      All layers stay separate/editable; builds append after existing
+      timeline content; a build report discloses every placeholder,
+      applied/skipped preset and created profile.
+- [x] **Per-scene regeneration**: regenerating a scene the user has
+      hand-edited NEVER overwrites it — the new version waits as a
+      proposal with explicit Replace / Keep mine actions; untouched
+      scenes take the regeneration immediately. "Rebuild scene clips"
+      replaces only that scene's segment at its original start time and
+      shifts later scenes' clips + keyframes when its duration changed.
+- [x] **Auto Edit honesty pass**: when the project has an approved
+      Director storyboard, the AI Auto Edit panel builds from that staged
+      data through the same shared builder (green "Director storyboard
+      approved" state) instead of running a parallel one-shot plan; the
+      legacy one-shot plan remains only for projects without a Director
+      session. No-key blocking unchanged.
+- [x] **Persistence**: the whole session (idea, stages, approvals, scene
+      builtClipIds/proposals) lives in `project.director`, an extension
+      field of project.json inside the .nxcs file — save/open and the 30 s
+      autosave restore the pipeline exactly. Pre-Phase-7 files load fine
+      (field absent). Unit-tested JSON round-trip.
+- [x] **Export**: the export graph now materialises data-URI image assets
+      (the placeholders) to temp files, so a Director-built project
+      exports end-to-end — `scripts/verify-export-director.js` renders a
+      built project (matched bg + placeholder bg + text) to a 6.00 s
+      ffprobe-validated MP4 and proves the placeholder scene's frame is
+      non-blank. Prior verifiers still pass.
+- [x] QA per the standing rule: 324/324 tests (292 baseline + 32 new:
+      JSON extraction/repair, validators, repair-retry runner, stage
+      state machine, timeline builder mapping, materialise idempotence,
+      regen isolation, segment rebuild + shifting, session round-trip,
+      PNG encoder, export data-URI materialisation). Driven QA (qa7.js)
+      against a LOCAL MOCK NVIDIA endpoint (the app's genuine
+      fetch/parse/validate/build code runs; only the endpoint is local):
+      full idea→timeline run incl. a deliberately malformed first story
+      reply recovered by the repair retry, character materialisation,
+      hand-edit → modified marker → re-approve, build (19 timeline clips),
+      edited-scene regeneration as a proposal (no overwrite), Replace,
+      segment rebuild, autosave persistence probe — ALL CHECKS PASS, 0
+      console errors, 4 screenshots reviewed. qa5/qa6 regressions green.
+      Two consecutive clean cycles on the final tree.
+- Honest leftovers: character clips still do not composite into the
+  FFmpeg export (Phase 9 gap — the export renders background + text +
+  audio; character stand-ins are preview/timeline layers today). The
+  one-shot `ai:generate-plan` IPC remains for the no-Director-session
+  Auto Edit path; its lenient parsing was not moved onto the Director
+  validator. Placeholder art is deliberately simple (gradient scene
+  cards / silhouette stand-ins) — it blocks out a scene honestly and is
+  meant to be replaced with real art.
 
 ## Phase 8 — Advanced Studio ⬜ (feature flags: documentaryMode, audioStudioAdvanced, templatesMarketplace)
 Documentary mode, advanced effects/audio, template library. (The Babylon.js 3D
@@ -381,7 +455,11 @@ engine (43 presets, blink, lip-sync), Character Studio (Ph.4 — profiles,
 turnaround, chroma-key cutout, versioning, characterId timeline clips),
 custom icon set, sample project, v0.3.0 Windows EXE release.
 Done since: NVIDIA full AI (Phase 6 — live model discovery, per-task
-models, streaming chat, timeout/retry config, usage history).
-In progress: Auto Edit full pipeline. Not started: Documentary mode, advanced audio/effects,
+models, streaming chat, timeout/retry config, usage history); AI Director
++ Auto Edit (Phase 7 — staged idea→story→screenplay→characters→
+storyboard→editable-timeline pipeline with repair-retried structured
+generation, per-scene regeneration, placeholder art disclosure, Director
+session persisted in the .nxcs file).
+Not started: Documentary mode, advanced audio/effects,
 templates, optimization dashboard expansion (Ph.9), final release pass (Ph.10).
 Removed from scope: all 3D (Boss, 2026-12-03 — studio is 2D-only).

@@ -17,6 +17,7 @@ const api = {
   aiSaveSettings: (s: unknown, key?: string) => ipcRenderer.invoke('ai:save-settings', s, key),
   aiTest: () => ipcRenderer.invoke('ai:test-connection'),
   aiGeneratePlan: (idea: string, style: string) => ipcRenderer.invoke('ai:generate-plan', idea, style),
+  aiDirectorGenerate: (task: string, messages: unknown) => ipcRenderer.invoke('ai:director-generate', task, messages),
   aiListModels: () => ipcRenderer.invoke('ai:list-models'),
   aiChatStart: (requestId: string, payload: unknown) => ipcRenderer.invoke('ai:chat-start', requestId, payload),
   aiChatStop: (requestId: string) => ipcRenderer.invoke('ai:chat-stop', requestId),

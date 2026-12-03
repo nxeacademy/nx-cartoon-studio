@@ -9,6 +9,8 @@ import {
 } from './icons';
 import { useStore, type PanelId } from './store';
 import CharacterStudio from './CharacterStudio';
+import AiDirectorView, { directorBuildOptions } from './AiDirector';
+import { buildDirectorTimeline } from '@shared/director';
 import FloatingPanel, { type PanelVariant } from './FloatingPanel';
 import { bridge, type AiChatHandle } from './bridge';
 import { AI_TASKS, historyTotals, resolveTaskConfig, taskLabel, type AiTaskId } from '@shared/ai';
@@ -167,13 +169,29 @@ function MediaLibrary() {
 
 /* ---------------- AI Auto Edit panel ---------------- */
 function AiAutoEditPanel() {
-  const { setOpenPanel, setNotice, project, addAssets } = useStore();
+  const { setOpenPanel, setNotice, project, addAssets, setView } = useStore();
   const [idea, setIdea] = useState('Create a funny Bangla cartoon about two friends in a village.');
   const [style, setStyle] = useState('Cartoon Style');
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<string | null>(null);
   const [ai, setAi] = useState<AiSettings | null>(null);
   useEffect(() => { void bridge().aiGetSettings().then(setAi); }, []);
+  // Phase 7 honesty rule: when this project has an AI Director session with
+  // an APPROVED storyboard, Auto Edit builds from that staged data through
+  // the same shared builder — never a parallel one-shot path that would
+  // ignore the user's reviewed stages.
+  const director = project.director;
+  const directorReady = !!(director?.scenes?.length && director.approvals?.storyboard);
+  const buildFromDirector = () => {
+    try {
+      const built = buildDirectorTimeline(useStore.getState().project, directorBuildOptions);
+      useStore.getState().setProjectSettings({
+        clips: built.project.clips, assets: built.project.assets, characters: built.project.characters,
+        tracks: built.project.tracks, director: built.project.director ?? null, name: built.project.name,
+      });
+      setResult(`Director timeline built: ${built.report.scenesBuilt} scenes, ${built.report.clipsCreated} clips added — backgrounds, characters and dialogue as separate editable clips${built.report.placeholderBackgrounds.length ? `; placeholder backgrounds for: ${built.report.placeholderBackgrounds.join(', ')}` : ''}.`);
+    } catch (e) { setResult(`Error: ${(e as Error).message}`); }
+  };
   const generate = async () => {
     if (!ai?.hasKey) { setResult(null); setNotice('NVIDIA AI is not configured — add an API key first.'); setOpenPanel('nvidia'); return; }
     setBusy(true); setResult(null);
@@ -211,9 +229,20 @@ function AiAutoEditPanel() {
       <select value={style} onChange={e => setStyle(e.target.value)} className="nx-field rounded-lg p-2 text-[12.5px]">
         {['Cartoon Style', 'Anime Mode', 'Comedy Mode', 'Cinematic Mode', 'Documentary Mode'].map(s => <option key={s}>{s}</option>)}
       </select>
-      <button onClick={generate} disabled={busy} className="nx-btn-primary w-full py-2.5 rounded-lg text-white font-semibold text-[13.5px] flex items-center justify-center gap-1.5">
-        <Sparkles size={15} />{busy ? 'Generating…' : 'Generate Project'}
-      </button>
+      {directorReady ? (
+        <div className="rounded-lg border border-green-500/40 bg-green-500/10 p-2.5 text-[12px] leading-relaxed">
+          <span className="font-medium text-green-300">AI Director storyboard approved</span>
+          <p className="text-nx-muted mt-1">This project has a reviewed Director pipeline ({director!.scenes!.length} scenes). Auto Edit builds from that staged data — the same builder the Director uses — instead of generating a separate one-shot plan.</p>
+          <button onClick={buildFromDirector} className="nx-btn-primary w-full mt-2 py-2 rounded-lg text-white font-semibold text-[12.5px] flex items-center justify-center gap-1.5">
+            <Sparkles size={14} /> Build Timeline from Director Storyboard
+          </button>
+          <button onClick={() => setView('ai-director')} className="w-full mt-1.5 py-1.5 rounded-lg bg-nx-panel3 text-[12px]">Review in AI Director</button>
+        </div>
+      ) : (
+        <button onClick={generate} disabled={busy} className="nx-btn-primary w-full py-2.5 rounded-lg text-white font-semibold text-[13.5px] flex items-center justify-center gap-1.5">
+          <Sparkles size={15} />{busy ? 'Generating…' : 'Generate Project'}
+        </button>
+      )}
       {!ai?.hasKey && (
         <div className="rounded-lg border border-yellow-500/40 bg-yellow-500/10 p-2.5 text-[12px] leading-relaxed">
           <span className="flex items-center gap-1 font-medium text-yellow-300"><AlertTriangle size={13} /> AI is not configured</span>
@@ -879,7 +908,7 @@ function NvidiaPanel({ compact }: { compact?: boolean }) {
         <p className="text-[10.5px] text-nx-muted leading-relaxed">The quick picks under AI Settings are labelled suggestions verified earlier — this list is fetched live from the provider every time you browse.</p>
       </>)}
       {nvTab === 'tasks' && (<>
-        <p className="text-[11.5px] text-nx-muted leading-relaxed">Each studio task can run on its own model. Generation features read these settings — AI Auto Edit / AI Director use the <b className="text-white">Auto Editing</b> config. Changes save when a field loses focus.</p>
+        <p className="text-[11.5px] text-nx-muted leading-relaxed">Each studio task can run on its own model. Generation features read these settings — AI Auto Edit uses the <b className="text-white">Auto Editing</b> config, and each AI Director stage uses its matching config (Story, Script, Character Design, Storyboard; scene regeneration uses Scene Design). Changes save when a field loses focus.</p>
         <div className="flex flex-col gap-2 max-h-[430px] overflow-y-auto pr-0.5" data-testid="ai-tasks-list">
           {AI_TASKS.map(t => {
             const cfg = resolveTaskConfig(ai, t.id);
@@ -1678,19 +1707,7 @@ function SettingsView() {
   );
 }
 
-function AiDirectorView() {
-  const { setView } = useStore();
-  return (
-    <div className="flex-1 flex min-h-0">
-      <AiAutoEditPanel />
-      <div className="flex-1 p-6 overflow-y-auto">
-        <h1 className="text-xl font-bold">AI Director</h1>
-        <p className="text-nx-muted text-[13px] mt-2 leading-relaxed max-w-[560px]">The Director uses your configured NVIDIA cloud model to turn a story idea into a scene plan, then builds real, editable text clips on the timeline (one per scene, with its dialogue). It never invents media: add your own assets in the editor and arrange them under each scene. Full autonomous production (character/scene generation providers, lip-sync, auto music) is Phase 6–7 work and stays behind feature flags until a real provider is configured.</p>
-        <button className="mt-4 px-4 py-2.5 rounded-lg bg-nx-primary text-white text-[13px]" onClick={() => setView('editor')}>Open in Video Editor</button>
-      </div>
-    </div>
-  );
-}
+
 
 function AnimationView() {
   return (

@@ -6,6 +6,18 @@ Phase 1–3 core build: Electron shell, .nxcs project engine, multitrack video e
 NVIDIA cloud-AI connection, and a real FFmpeg rendering pipeline. See
 `docs/ARCHITECTURE.md` and `docs/ROADMAP.md`.
 
+## Download (Windows)
+
+Get the latest Windows build from the
+[**Releases page**](https://github.com/nxeacademy/nx-cartoon-studio/releases):
+
+- **NX-Cartoon-Studio-Setup.exe** — installer (Start Menu + desktop shortcut)
+- **NX-Cartoon-Studio-Portable.exe** — portable, no installation needed
+
+Windows 10/11, 64-bit. No NVIDIA GPU required — AI features use the NVIDIA cloud API.
+The EXEs are not code-signed yet, so Windows SmartScreen may warn on first run
+("More info → Run anyway").
+
 ## Run it
 
 ```bash

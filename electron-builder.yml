@@ -27,7 +27,7 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: NX Cartoon Studio
-  artifactName: NX-Cartoon-Studio-Setup-${version}.exe
+  artifactName: NX-Cartoon-Studio-Setup.exe
 portable:
-  artifactName: NX-Cartoon-Studio-Portable-${version}.exe
+  artifactName: NX-Cartoon-Studio-Portable.exe
 publish: null

@@ -1,0 +1,58 @@
+name: Release Windows EXE
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build app (typecheck + Vite)
+        run: npm run build
+
+      - name: Build EXEs (NSIS installer + portable)
+        run: npx electron-builder --win --x64 --publish never
+
+      - name: Upload EXEs as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx-cartoon-studio-exe
+          path: |
+            release/NX-Cartoon-Studio-Setup.exe
+            release/NX-Cartoon-Studio-Portable.exe
+
+      - name: Attach EXEs to the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/NX-Cartoon-Studio-Setup.exe
+            release/NX-Cartoon-Studio-Portable.exe
+          body: |
+            ## NX Cartoon Studio — Windows downloads
+
+            - **NX-Cartoon-Studio-Setup.exe** — installer (Start Menu + desktop shortcut)
+            - **NX-Cartoon-Studio-Portable.exe** — portable, no installation needed
+
+            Windows 10/11, 64-bit. No NVIDIA GPU required — AI features use the NVIDIA cloud API.
+
+            Note: the EXEs are not code-signed yet, so Windows SmartScreen may show
+            "Windows protected your PC" on first run — choose "More info → Run anyway".
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

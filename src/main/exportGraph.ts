@@ -6,6 +6,10 @@ import {
   normalizeTransition, trimNum, xfadeName,
 } from '../shared/effects';
 import { clampPan } from '../shared/audio';
+import { sampleTransformProps } from '../shared/timeline';
+import { sampleClipPose } from '../features/animation/engine';
+import { bodyPoseTransform } from '../features/animation/rig';
+import type { Clip } from '../shared/types';
 
 /**
  * Escape a filesystem path for use as an FFmpeg filter option value.
@@ -31,6 +35,108 @@ function num(v: unknown, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+/* ==================================================================== *
+ * Phase 9 — character-layer bake.
+ *
+ * Character-track clips (Clip.type 'character') composite in the
+ * preview (PixiJS stage / DOM fallback) but, until this phase, never
+ * reached the export: the graph rendered background + text + audio
+ * only. The bake below renders each character clip as an overlay layer
+ * ABOVE the assembled video sequence and BELOW the text clips — the
+ * same stacking the preview uses.
+ *
+ * Sampling is NOT re-implemented: the geometry at any instant comes
+ * from the exact functions the preview samples —
+ * sampleTransformProps (clip transform keyframes) and sampleClipPose +
+ * bodyPoseTransform (rig pose → body-level sprite transform) — and the
+ * layout constants are the preview's own (see charPoseStyle in App.tsx
+ * and PixiCharacterStage): the sprite's height is 46% of the frame,
+ * its centre sits at leftPct = (18 + (clip.start·13) mod 52)% of the
+ * width with its bottom edge at 96% of the height, rig offsets are
+ * dispH/175 px per rig unit. Two documented mappings:
+ *  - Clip x/y offsets are stored in preview pixels; the export treats
+ *    them as PROJECT-space pixels (project.width × project.height)
+ *    scaled linearly to the output size, so at the common case
+ *    (export = project resolution) they map 1:1.
+ *  - Motion is SEGMENTED: the clip is cut at every keyframe time
+ *    (transform + pose) AND on a uniform grid of at most
+ *    CHAR_SEGMENT_SECONDS, then each segment is one overlay with the
+ *    geometry sampled at the segment midpoint. Position, scale,
+ *    rotation and opacity are therefore step-constant within a
+ *    segment (≤0.5 s steps for clips up to 24 s; longer clips thin
+ *    the grid to stay within MAX_CHAR_SEGMENTS) — a step
+ *    approximation of the preview's continuous interpolation, exact
+ *    at segment midpoints. A keyframe-free clip is a static overlay,
+ *    exactly like the preview's static pose.
+ *
+ * Character effects: eq / gblur / chroma key apply in the segment chain
+ * (chroma keys over the SCENE here — a real layer — unlike the video
+ * sequence, which keys over black). Speed/reverse do not apply: a
+ * character clip is a still whose timing is the keyframe system (the
+ * Phase 8 panel says the same). Shape masks stay preview-only
+ * (Phase 8 parity note).
+ * ==================================================================== */
+
+export const MAX_CHAR_SEGMENTS = 48;
+/** Longest single baked segment for clips short enough to afford it. */
+export const CHAR_SEGMENT_SECONDS = 0.5;
+
+export interface CharacterGeometry {
+  dispW: number; dispH: number;
+  centerX: number; centerY: number;
+  rotationDeg: number; opacity: number; flipX: boolean;
+}
+
+/** Preview-identical character geometry at an absolute timeline time. */
+export function characterGeometryAt(
+  clip: Clip, asset: Asset | undefined, atTime: number,
+  W: number, H: number, projectW: number, projectH: number,
+): CharacterGeometry {
+  const vp = sampleTransformProps(clip, atTime);
+  const bt = bodyPoseTransform(sampleClipPose(clip, atTime));
+  const aspect = asset && asset.width > 0 && asset.height > 0 ? asset.width / asset.height : 1;
+  const dispH = 0.46 * H * Math.max(0.05, vp.scale) * Math.max(0.05, bt.scale);
+  const dispW = dispH * aspect;
+  const k = dispH / 175; // rig design units → px (175 ≈ full-body span)
+  const leftPct = (18 + ((clip.start * 13) % 52)) / 100;
+  const sx = projectW > 0 ? W / projectW : 1;
+  const sy = projectH > 0 ? H / projectH : 1;
+  const centerX = W * leftPct + vp.x * sx + bt.dx * k;
+  const bottom = 0.96 * H + vp.y * sy + bt.dy * k;
+  return {
+    dispW, dispH, centerX, centerY: bottom - dispH / 2,
+    rotationDeg: vp.rotation + bt.rotation, opacity: vp.opacity, flipX: !!vp.flipX,
+  };
+}
+
+/** Segment boundaries (absolute times) for a character clip: the clip
+ * edges, every keyframe time inside it, and a uniform grid of at most
+ * CHAR_SEGMENT_SECONDS (so motion between sparse keyframes is still
+ * captured), thinned evenly when there are more than maxSegments.
+ * Returns [t0, t1] pairs covering the clip. */
+export function characterSegmentBounds(clip: Clip, maxSegments = MAX_CHAR_SEGMENTS): [number, number][] {
+  const start = clip.start;
+  const end = clip.start + Math.max(0.1, clip.duration);
+  const times = new Set<number>([start, end]);
+  for (const kf of clip.keyframes) {
+    if (kf.time > start + 1e-4 && kf.time < end - 1e-4) times.add(Math.round(kf.time * 1000) / 1000);
+  }
+  for (let t = start + CHAR_SEGMENT_SECONDS; t < end - 1e-4; t += CHAR_SEGMENT_SECONDS) {
+    times.add(Math.round(t * 1000) / 1000);
+  }
+  let sorted = [...times].sort((a, b) => a - b);
+  if (sorted.length > maxSegments + 1) {
+    const picked = [sorted[0]];
+    const step = (sorted.length - 1) / maxSegments;
+    for (let i = 1; i < maxSegments; i++) picked.push(sorted[Math.round(i * step)]);
+    picked.push(sorted[sorted.length - 1]);
+    sorted = [...new Set(picked)].sort((a, b) => a - b);
+  }
+  const out: [number, number][] = [];
+  for (let i = 0; i < sorted.length - 1; i++) out.push([sorted[i], sorted[i + 1]]);
+  return out;
+}
+
 /**
  * Builds the FFmpeg argument list for a project export.
  * Pure apart from writing drawtext temp files into tmpDir — unit-testable and
@@ -47,6 +153,8 @@ function num(v: unknown, fallback: number): number {
  * - ALL audio-track clips are mixed: each is trimmed, speed/reverse
  *   adjusted, gained, faded (afade), panned (stereotools) and delayed to
  *   its timeline start (adelay), then amix'ed under the master volume.
+ * - Phase 9: character-track clips are baked in as overlay layers
+ *   between the sequence and the text (see the Phase 9 block below).
  */
 export function buildExportArgs(
   project: Project, opts: ExportOptions, tmpDir: string,
@@ -157,7 +265,64 @@ export function buildExportArgs(
     if (accLabel !== '[vcat]') filters.push(`${accLabel}null[vcat]`);
   }
 
+  /* ---------- characters: overlay layers baked from the preview sampling (Phase 9) ---------- */
+  const visibleTrackIds = new Set(project.tracks.filter(t => t.visible).map(t => t.id));
+  const trackOrder = new Map(project.tracks.map((t, i) => [t.id, i]));
+  const charClips = project.clips
+    .filter(c => c.type === 'character' && visibleTrackIds.has(c.trackId) && c.assetId && byId.get(c.assetId!) && exists(byId.get(c.assetId!)!))
+    .sort((a, b) => ((trackOrder.get(a.trackId) ?? 0) - (trackOrder.get(b.trackId) ?? 0)) || (a.start - b.start));
   let vLabel = videoClips.length === 0 ? '[0:v]' : '[vcat]';
+  charClips.forEach((clip, ci) => {
+    const asset = byId.get(clip.assetId!)!;
+    const fx = clipEffectsOf(clip);
+    // Visible segments only: a segment whose sampled opacity is ~0 (or
+    // whose sprite is degenerately small) renders nothing in the
+    // preview either, so it gets no overlay.
+    const segs = characterSegmentBounds(clip)
+      .map(([t0, t1]) => ({ t0, t1, g: characterGeometryAt(clip, asset, (t0 + t1) / 2, W, H, project.width, project.height) }))
+      .filter(s => s.g.opacity > 0.001 && s.g.dispW >= 2 && s.g.dispH >= 2);
+    if (segs.length === 0) return;
+    const idx = inputCount++;
+    args.push('-loop', '1', '-t', trimNum(Math.max(0.1, clip.duration)), '-i', pathOf(asset));
+    if (segs.length > 1) {
+      filters.push(`[${idx}:v]fps=${opts.fps},split=${segs.length}${segs.map((_, j) => `[sp${ci}_${j}]`).join('')}`);
+    }
+    segs.forEach((s, j) => {
+      const src = segs.length > 1 ? `[sp${ci}_${j}]` : `[${idx}:v]`;
+      const dw = Math.max(2, Math.round(s.g.dispW));
+      const dh = Math.max(2, Math.round(s.g.dispH));
+      const chain: string[] = [
+        `fps=${opts.fps}`,
+        `trim=start=${trimNum(Math.max(0, s.t0 - clip.start))}:end=${trimNum(Math.max(0.01, s.t1 - clip.start))}`,
+        `setpts=PTS-STARTPTS+${trimNum(s.t0)}/TB`,
+        `scale=${dw}:${dh}`,
+      ];
+      if (s.g.flipX) chain.push('hflip');
+      if (fx.brightness !== 0 || fx.contrast !== 1 || fx.saturation !== 1) {
+        chain.push(`eq=brightness=${trimNum(fx.brightness)}:contrast=${trimNum(fx.contrast)}:saturation=${trimNum(fx.saturation)}`);
+      }
+      if (fx.blur > 0) chain.push(`gblur=sigma=${trimNum(fx.blur)}`);
+      chain.push('format=yuva420p');
+      if (fx.chromaKey?.enabled) {
+        const sim = 0.01 + (fx.chromaKey.tolerance / 100) * 0.49;
+        chain.push(`chromakey=${fx.chromaKey.color.replace('#', '0x')}:similarity=${trimNum(sim)}:blend=0.1`);
+      }
+      let bw = dw, bh = dh;
+      if (Math.abs(s.g.rotationDeg) > 0.01) {
+        const rad = (s.g.rotationDeg * Math.PI) / 180;
+        bw = Math.max(2, Math.ceil(Math.abs(dw * Math.cos(rad)) + Math.abs(dh * Math.sin(rad))));
+        bh = Math.max(2, Math.ceil(Math.abs(dw * Math.sin(rad)) + Math.abs(dh * Math.cos(rad))));
+        chain.push(`rotate=${trimNum(rad)}:ow=${bw}:oh=${bh}:fillcolor=black@0`);
+      }
+      if (s.g.opacity < 0.999) chain.push(`colorchannelmixer=aa=${trimNum(Math.max(0, Math.min(1, s.g.opacity)))}`);
+      filters.push(`${src}${chain.join(',')}[ch${ci}_${j}]`);
+      const ox = Math.round(s.g.centerX - bw / 2);
+      const oy = Math.round(s.g.centerY - bh / 2);
+      filters.push(`${vLabel}[ch${ci}_${j}]overlay=x=${ox}:y=${oy}:eof_action=pass:enable='between(t,${trimNum(s.t0)},${trimNum(s.t1)})'[vo${ci}_${j}]`);
+      vLabel = `[vo${ci}_${j}]`;
+    });
+  });
+
   textClips.forEach((tc, i) => {
     const txtFile = path.join(tmpDir, `text-${i}.txt`);
     fs.writeFileSync(txtFile, tc.properties.text || '', 'utf8');

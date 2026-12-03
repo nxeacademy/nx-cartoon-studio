@@ -1,19 +1,32 @@
 appId: com.nexacademy.nxcartoonstudio
 productName: NX Cartoon Studio
 copyright: Copyright © 2026 Nex Academy
+# Phase 9 size trim: maximum NSIS compression (the payload analysis and
+# before/after numbers live in docs/ROADMAP.md, Phase 9 section).
+compression: maximum
 directories:
   output: release
   buildResources: build
 files:
   - dist/**
   - package.json
+# extraResources ship ONLY the binaries the packaged app actually loads
+# (ffmpegPath.ts resolves <resources>/ffmpeg-static/ffmpeg.exe and
+# <resources>/ffprobe-static/bin/win32/x64/ffprobe.exe). Before Phase 9
+# these entries copied the ENTIRE npm packages — ffprobe-static alone
+# carried 336 MB of darwin/linux/win32 ia32+x64 builds into a Windows
+# x64 installer, and both packages were ALSO duplicated inside the asar
+# (they are devDependencies now, so electron-builder no longer packs
+# them; they remain packaging inputs here and a try/caught dev fallback
+# in ffmpegPath.ts). Packaging targets Windows x64 (release workflow);
+# other platforms fall back to a PATH ffmpeg/ffprobe.
 extraResources:
   - from: node_modules/ffmpeg-static
     to: ffmpeg-static
-    filter: ["**/*"]
+    filter: ["ffmpeg.exe", "ffmpeg"]
   - from: node_modules/ffprobe-static
     to: ffprobe-static
-    filter: ["**/*"]
+    filter: ["bin/win32/x64/ffprobe.exe"]
 win:
   target:
     - target: nsis

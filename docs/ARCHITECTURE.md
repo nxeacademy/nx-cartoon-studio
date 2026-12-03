@@ -47,16 +47,23 @@ and builds editable text clips from it. No GPU/CUDA/local model is ever required
 key, generation is disabled with an explanation — nothing is simulated.
 
 ## Rendering
-`exportGraph.ts` builds one FFmpeg filter graph: video/image clips on video+character tracks
-are scaled/padded to project resolution and concatenated in timeline order; text clips are
-burned in with `drawtext` (temp text files); the first audio-track clip is trimmed and mixed;
-silent stereo is generated when there is no audio. Progress is parsed from FFmpeg stderr
-`time=` and streamed over IPC; cancel kills the process. Success is shown only after ffprobe
-validates the output's streams.
+`exportGraph.ts` builds one FFmpeg filter graph: video/image clips are scaled/padded to the
+output resolution and assembled in timeline order (concat, or `xfade` where a transition is
+stored — Phase 8), with per-clip effects (eq/gblur/chromakey/setpts/reverse); character-track
+clips are then baked in as overlay layers (Phase 9 — geometry sampled from the same
+`sampleTransformProps`/`sampleClipPose` code the preview uses, in ≤0.5 s segments); text
+clips are burned in last with `drawtext` (temp text files); ALL audio-track clips are mixed
+(trim, gain, fades, pan, delay, `amix` under the master volume); silent stereo is generated
+when there is no audio. Progress is parsed from FFmpeg stderr `time=` and streamed over IPC;
+cancel kills the process. Success is shown only after ffprobe validates the output's streams.
 
-Known pipeline limits (Phase 3 scope): audio uses the first audio clip only; character/effect
-track compositing, transitions and keyframe animation in export arrive in later phases.
-Preview is DOM-based (`<video>`/`<img>`/overlay text) synced to the playhead.
+Known pipeline limits: effect-track clips are timeline markers (they do not composite in
+preview or export); shape masks are preview-only; the video sequence is a gapless
+concatenation in start order, so overlay/text timing assumes clips butt against each other
+(the model the editor's sample projects and builders produce).
+Preview compositing is DOM layers (video/image/text) plus a PixiJS WebGL stage for character
+sprites (Phase 5), synced to the playhead; a per-user proxy quality setting (Phase 9) can
+scale the stage's internal raster to 1/2 or 1/4 without touching the project.
 
 ## Character Studio (Phase 4)
 `src/shared/characters.ts` holds the pure profile logic (create / patch /

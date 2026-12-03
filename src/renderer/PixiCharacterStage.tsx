@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Application, Assets, BlurFilter, ColorMatrixFilter, Graphics, Sprite, type Texture } from 'pixi.js';
-import { useStore } from './store';
+import { useStore, PREVIEW_QUALITY_FACTORS } from './store';
 import { clipsAtTime, sampleTransformProps } from '@shared/timeline';
 import { pathToFileUrl } from '@shared/fileUrl';
 import { clipEffectsOf } from '@shared/effects';
@@ -9,6 +9,10 @@ import { bodyPoseTransform, sampleClipPose } from '../features/animation';
 import type { Asset, Clip } from '@shared/types';
 
 export type PixiStageState = 'loading' | 'ready' | 'fallback';
+
+/** Live host ResizeObservers (Phase 9), keyed by host element so the
+ * effect cleanup can disconnect the right one. */
+const resizeObservers = new Map<HTMLDivElement, ResizeObserver>();
 
 /**
  * PixiJS 2D stage for the editor preview's CHARACTER layers (Phase 5).
@@ -42,6 +46,8 @@ export default function PixiCharacterStage({ onStateChange }: { onStateChange: (
     const fail = () => {
       if (cancelled) return;
       cancelled = true;
+      resizeObservers.get(host)?.disconnect();
+      resizeObservers.delete(host);
       try { app?.destroy(true, { children: true }); } catch { /* already gone */ }
       app = null;
       host.dataset.pixiStage = 'fallback';
@@ -59,6 +65,18 @@ export default function PixiCharacterStage({ onStateChange }: { onStateChange: (
         app = a;
         host.appendChild(a.canvas);
         a.canvas.style.pointerEvents = 'none';
+
+        // Phase 9: Pixi's resizeTo does not reliably track host resizes
+        // driven by the preview proxy-quality scaler (the canvas kept
+        // its boot resolution when the quality changed live, so Half /
+        // Quarter only took effect after a reload). Observe the host
+        // ourselves and resize explicitly — this is what makes the
+        // proxy modes real.
+        const ro = new ResizeObserver(() => {
+          try { a.resize(); } catch { /* app tearing down */ }
+        });
+        ro.observe(host);
+        resizeObservers.set(host, ro);
 
         const sprites = new Map<string, Sprite>();
         const loading = new Set<string>();
@@ -123,6 +141,11 @@ export default function PixiCharacterStage({ onStateChange }: { onStateChange: (
             if (!sp || !sp.texture || sp.texture.width === 0) continue;
             const vp = sampleTransformProps(clip, s.playhead);
             const bt = bodyPoseTransform(sampleClipPose(clip, s.playhead));
+            // Phase 9: vp.x/vp.y are FULL-stage px — inside the proxy
+            // scaler the stage is factor× smaller, so scale the px
+            // offsets by the factor (positions stay identical at
+            // every preview quality).
+            const qf = PREVIEW_QUALITY_FACTORS[s.previewQuality];
             const dispH = H * 0.46 * vp.scale * bt.scale;
             const dispW = dispH * (sp.texture.width / sp.texture.height);
             const k = dispH / 175; // rig design units → px (175 ≈ full-body span)
@@ -130,8 +153,8 @@ export default function PixiCharacterStage({ onStateChange }: { onStateChange: (
             sp.width = dispW;
             sp.height = dispH;
             if (vp.flipX) sp.scale.x = -Math.abs(sp.scale.x);
-            sp.x = W * leftPct + dispW / 2 + vp.x + bt.dx * k;
-            sp.y = H * 0.96 - dispH / 2 + vp.y + bt.dy * k;
+            sp.x = W * leftPct + dispW / 2 + vp.x * qf + bt.dx * k;
+            sp.y = H * 0.96 - dispH / 2 + vp.y * qf + bt.dy * k;
             sp.rotation = ((vp.rotation + bt.rotation) * Math.PI) / 180;
             sp.alpha = vp.opacity;
             sp.visible = true;
@@ -188,6 +211,8 @@ export default function PixiCharacterStage({ onStateChange }: { onStateChange: (
 
     return () => {
       cancelled = true;
+      resizeObservers.get(host)?.disconnect();
+      resizeObservers.delete(host);
       try { app?.destroy(true, { children: true }); } catch { /* noop */ }
       app = null;
     };

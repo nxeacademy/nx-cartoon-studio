@@ -22,6 +22,20 @@ export interface ExportHistoryEntry {
   id: string; at: string; format: string; durationSec: number; outputPath: string; probeSummary: string;
 }
 
+/** Phase 9: preview render-quality (proxy) modes. The factor scales
+ * the preview stage's internal raster size — the project and exports
+ * are never touched. Persisted per user (localStorage), NOT per
+ * project: it is a machine/comfort setting, not document data. */
+export type PreviewQuality = 'full' | 'half' | 'quarter';
+export const PREVIEW_QUALITY_FACTORS: Record<PreviewQuality, number> = { full: 1, half: 0.5, quarter: 0.25 };
+const LS_PREVIEW_QUALITY = 'nx-preview-quality';
+export function loadPreviewQuality(): PreviewQuality {
+  try {
+    const v = localStorage.getItem(LS_PREVIEW_QUALITY);
+    return v === 'half' || v === 'quarter' ? v : 'full';
+  } catch { return 'full'; }
+}
+
 export interface ExportRuntime {
   status: 'idle' | 'rendering' | 'done' | 'error' | 'cancelled';
   progress: number; stage: string; startedAt: number | null; elapsedSec: number;
@@ -62,6 +76,11 @@ interface State {
   addTransformKeyframes(clipId: string, props: Partial<Record<'x' | 'y' | 'scale' | 'rotation' | 'opacity', number>>, atTime: number): void;
   deleteKeyframe(clipId: string, keyframeId: string): void;
   exportRt: ExportRuntime;
+  /* Phase 9: preview quality (per-user) + measured preview FPS. */
+  previewQuality: PreviewQuality;
+  setPreviewQuality(q: PreviewQuality): void;
+  previewFps: number;
+  setPreviewFps(n: number): void;
   exportOutputPath: string | null;
   setExportOutputPath(p: string | null): void;
   startExport(): Promise<void>;
@@ -172,6 +191,13 @@ export const useStore = create<State>((set, get) => {
     },
     exportOutputPath: null,
     setExportOutputPath: p => set({ exportOutputPath: p }),
+    previewQuality: loadPreviewQuality(),
+    setPreviewQuality: q => {
+      try { localStorage.setItem(LS_PREVIEW_QUALITY, q); } catch { /* persistence is best-effort */ }
+      set({ previewQuality: q });
+    },
+    previewFps: 0,
+    setPreviewFps: n => { if (Math.abs(get().previewFps - n) >= 1) set({ previewFps: Math.round(n) }); },
     exportRt: { status: 'idle', progress: 0, stage: '', startedAt: null, elapsedSec: 0, message: null, outputPath: null, history: [] },
     startExport: async () => {
       const s = get();

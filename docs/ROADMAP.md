@@ -364,8 +364,124 @@ removed from scope by Boss's 2D-only decision, 2026-12-03.)
 - [ ] Template library / marketplace (templatesMarketplace) — NOT in the
       Phase 8 brief; stays flagged off for a later phase.
 
-## Phase 9 — Optimization ⬜
-Proxy preview resolutions, cache management, performance dashboard expansion, crash testing.
+## Phase 9 — Optimization ✅ (v0.9.0, 2026-12-03)
+- [x] **CHARACTER BAKE — the Phase 3–8 gap is CLOSED.** Character-track
+      clips now render into exports as overlay layers between the video
+      sequence and the text (the preview's stacking). The graph samples
+      the SAME code the preview samples — `sampleTransformProps` (clip
+      transform keyframes) + `sampleClipPose`/`bodyPoseTransform` (rig
+      pose → body-level sprite transform) — with the preview's own
+      layout constants (sprite height 46% of frame, centre at
+      (18 + start·13 mod 52)% width, bottom edge at 96% height, rig
+      offsets dispH/175 per unit). The pure animation files
+      (engine/rig/easing/types) are now also compiled into the main
+      process (tsconfig.main include) — one sampling implementation,
+      not two. **Approach + documented approximations:**
+      - Motion is SEGMENTED: each clip is cut at every keyframe time
+        plus a uniform ≤0.5 s grid (cap 48 segments; longer clips thin
+        the grid), and each segment is one `overlay` with the geometry
+        sampled at its midpoint — position/scale/rotation/opacity are
+        step-constant inside a segment and exact at midpoints (the
+        preview interpolates continuously; transform keyframes are
+        linear in BOTH, via the shared sampler). A keyframe-free clip
+        is a single static overlay, exactly like the preview.
+      - Clip x/y are treated as PROJECT-space pixels scaled linearly
+        to the output size (1:1 when export = project resolution,
+        the default) — the preview stores them in stage pixels.
+      - Character effects: eq/gblur apply in the segment chain;
+        chroma key keys over the SCENE (a real layer — better than
+        the video sequence's over-black). Speed/reverse do NOT apply
+        (a character clip is a still; its timing is the keyframe
+        system — the Phase 8 panel already said so). Shape masks stay
+        preview-only (Phase 8). Hidden character tracks bake nothing
+        (matches `clipsAtTime`); fully transparent segments are
+        skipped. Rotation uses FFmpeg `rotate` with a transparent
+        fill and an expanded canvas — direction verified clockwise,
+        matching CSS/Pixi.
+      - PIXEL PROOF (`scripts/verify-export-phase9.js`, 12 checks):
+        a character with x keyframes 0→300 over 6 s renders with its
+        red-pixel centroid at x=152.5 (expected 152.7) at t=0.75 and
+        x=376.5 (expected 377.7) at t=5.25 (Δ224 px); a static
+        character fades G 189→61 under opacity keyframes 1→0.2 and is
+        gone after its clip ends; a +90° rotation puts the red half
+        on top; output is a 6.00 s ffprobe-valid MP4. All five prior
+        export verifiers still pass. The Effects-panel note that said
+        "character layers are not part of the export sequence yet"
+        was rewritten, and ARCHITECTURE.md's rendering section now
+        describes the real graph.
+- [x] **PREVIEW PROXY QUALITY** (per-user, NOT per project): a
+      Preview toolbar select — Full / 1/2 / 1/4 — persisted in
+      localStorage (`nx-preview-quality`). The stage is laid out at
+      factor× size inside a CSS-transform upscale, so DOM layers AND
+      the Pixi canvas genuinely rasterise at the lower resolution
+      while the on-screen frame never changes size; the project and
+      exports are untouched. Two real bugs were found by driven QA
+      and fixed: (1) Pixi's `resizeTo` did not track live host
+      resizes (quality changes only applied after a reload) — the
+      stage now observes its host and calls `app.resize()`
+      explicitly; (2) px-authored stage values (caption font size,
+      clip x/y translations in DOM + Pixi) inflated by 1/factor —
+      they are now multiplied by the factor where consumed, so
+      on-screen geometry is INVARIANT across qualities (qa9 measures
+      caption height 28 px at both Full and 1/4, character centre
+      Δ 0.0 px; the drag handler maps 1:1 again as a consequence).
+      The empty-stage note moved out of the scaler (UI chrome must
+      not inflate). Driven proof: qa9.js, 17 checks (canvas backing
+      738→185 px at 1/4, playback advancing, persistence across
+      reload, restore at Full).
+- [x] **PERFORMANCE DASHBOARD** (Settings view): measured numbers
+      only — preview FPS from a real rAF meter in the Preview
+      component (rolling 1 s window, `fpsFromSamples`), project
+      stats from the live project (duration, clips/tracks/assets,
+      characters/keyframes via `summarizeProject`), last export
+      (format, media duration, measured render time, path) from the
+      export runtime, JS heap from `performance.memory` where the
+      platform exposes it ('n/a' otherwise; a note states the heap
+      excludes native/Electron memory rather than estimating it).
+      Pure helpers live in `src/shared/perf.ts`, unit-tested.
+- [x] **EXE SIZE TRIM** — measured locally with
+      `electron-builder --win --x64 --dir` (the tree completes; only
+      the wine-dependent exe-editing step cannot run on Linux):
+      unpacked payload **1.2 GB → 414 MB**. Breakdown of the BEFORE
+      tree: Electron runtime ≈290 MB; `resources/ffprobe-static`
+      336 MB (the extraResources filter copied EVERY platform/arch
+      build); `resources/ffmpeg-static` 77 MB; `app.asar` 90 MB;
+      `app.asar.unpacked` 412 MB — the two binary packages were
+      shipped TWICE (extraResources + asar), and pixi.js (~87 MB)
+      shipped raw even though Vite bundles it. Fixes:
+      extraResources now copy only `ffmpeg.exe`/`ffmpeg` and
+      `bin/win32/x64/ffprobe.exe` (61 MB — exactly the paths
+      `ffmpegPath.ts` resolves); pixi.js, zustand, ffmpeg-static and
+      ffprobe-static moved to devDependencies (build-time only:
+      Vite bundles the first two; the binaries remain packaging
+      inputs + a try/caught dev fallback), leaving jszip as the only
+      runtime dependency — app.asar 90 MB → 9.1 MB and the 412 MB
+      unpacked dupe is gone; `compression: maximum` for NSIS;
+      sample PNGs downscaled to their display size (boy/girl
+      1600→1024, tree 1920→1280; sample assets 5.9 → 4.0 MB, aspect
+      preserved). AFTER tree verified: the packaged ffprobe/ffmpeg
+      sit at exactly the paths the app loads, asar contains only
+      dist + the jszip dep tree. The final NSIS installer size is
+      NOT claimed here — it will be measured by the v0.9.0 CI
+      release (v0.8.0's was ~316 MB from a 1.2 GB payload).
+- [x] QA per the standing rule: dev rounds found (1) the Pixi
+      live-resize bug, (2) the proxy px-inflation bug, (3) two
+      phase9 unit-test assertion bugs (label order; the background
+      image clip also uses `-loop`), (4) qa9 harness fixes (editor
+      navigation, deterministic seek). Final state: 376/376 tests
+      (355 baseline + 21 new: segment bounds, geometry sampling,
+      graph overlays, perf helpers), TS build clean, 6/6 export
+      verifiers, qa9 17/17 + qa8 + qa5 regressions all-pass, 0
+      console errors, screenshots reviewed (quarter-quality stage
+      with invariant caption/character geometry, dashboard with live
+      values, exported motion frame pair) — two consecutive clean
+      cycles on the final tree.
+- Honest leftovers: the bake's step approximation means very fast
+      keyframed motion (sub-0.5 s spacing on long clips) renders in
+      coarser steps than the preview; PixiJS in packaged Electron on
+      Windows is still not verified (Phase 10; the DOM fallback +
+      the new explicit resize path cover correctness); the final
+      installer size awaits the CI release measurement.
 
 ## Phase 10 — Release ⬜
 Windows regression pass, NSIS + portable build on Windows, docs/manual, sample project.
@@ -536,6 +652,10 @@ models, streaming chat, timeout/retry config, usage history); AI Director
 storyboard→editable-timeline pipeline with repair-retried structured
 generation, per-scene regeneration, placeholder art disclosure, Director
 session persisted in the .nxcs file).
-Not started: Documentary mode, advanced audio/effects,
-templates, optimization dashboard expansion (Ph.9), final release pass (Ph.10).
+Done since: Documentary mode + advanced audio/effects (Phase 8);
+character-animation export bake, preview proxy quality, performance
+dashboard and the EXE size trim (Phase 9 — character layers DO
+composite into exports now; the Phase 7 leftover note above is
+superseded by the Phase 9 section).
+Not started: templates (flagged off), final release pass (Ph.10).
 Removed from scope: all 3D (Boss, 2026-12-03 — studio is 2D-only).

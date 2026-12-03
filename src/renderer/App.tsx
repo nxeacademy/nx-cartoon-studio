@@ -29,6 +29,8 @@ import { clipsAtTime, formatTimecode, projectDuration, sampleTransformProps } fr
 import { cssImageUrl, pathToFileUrl } from '@shared/fileUrl';
 import { clipEffectsOf, cssClipPathFor, cssFilterFor, effectiveDuration, normalizeTransition, TRANSITION_TYPES } from '@shared/effects';
 import { fadeGainAt } from '@shared/audio';
+import { fpsFromSamples, formatBytes, formatDuration, summarizeProject } from '@shared/perf';
+import { PREVIEW_QUALITY_FACTORS, type PreviewQuality } from './store';
 import { useChromaUrl } from './chromaPreview';
 import AudioStudio from './AudioStudio';
 import DocumentaryStudio from './DocumentaryStudio';
@@ -356,7 +358,25 @@ function TransitionLayer({ project, playhead, playing }: { project: Project; pla
 
 /* ---------------- Preview ---------------- */
 function Preview() {
-  const { project, playhead, playing, setPlayhead, setPlaying, setProjectSettings, selectedClipId, onionSkin } = useStore();
+  const { project, playhead, playing, setPlayhead, setPlaying, setProjectSettings, selectedClipId, onionSkin, previewQuality, setPreviewQuality } = useStore();
+  const qualityFactor = PREVIEW_QUALITY_FACTORS[previewQuality];
+
+  // Phase 9: preview FPS meter — a real rAF loop counting frames into a
+  // rolling 1 s window; the result feeds the Performance dashboard.
+  // Runs whenever the editor is mounted (playing or not), so the
+  // number reflects the actual stage rendering cost.
+  useEffect(() => {
+    let raf = 0;
+    const samples: number[] = [];
+    const loop = (now: number) => {
+      samples.push(now);
+      while (samples.length > 2 && now - samples[0] > 1000) samples.shift();
+      useStore.getState().setPreviewFps(fpsFromSamples(samples));
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, []);
   const [pixiState, setPixiState] = useState<PixiStageState>('loading');
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -441,6 +461,9 @@ function Preview() {
     dragCharRef.current = { clipId: clip.id, startX: e.clientX, startY: e.clientY, origX: eff.x, origY: eff.y };
     const onMove = (ev: MouseEvent) => {
       const d = dragCharRef.current; if (!d) return;
+      // vp.x/vp.y are full-stage px and the proxy scaler compensates
+      // them by the quality factor at render time (charPoseStyle), so
+      // a screen-space drag delta maps 1:1 onto vp at every quality.
       useStore.getState().setClipProps(d.clipId, { x: Math.round(d.origX + (ev.clientX - d.startX)), y: Math.round(d.origY + (ev.clientY - d.startY)) }, false);
     };
     const onUp = () => {
@@ -470,7 +493,10 @@ function Preview() {
     const aspect = a && a.width > 0 && a.height > 0 ? a.width / a.height : 1;
     return {
       height: '46%', aspectRatio: a && a.width > 0 && a.height > 0 ? `${a.width} / ${a.height}` : '1', left: `${18 + (c.start * 13) % 52}%`, bottom: '4%', opacity: vp.opacity,
-      transform: `translate(${vp.x}px, ${vp.y}px) translate(${(bt.dx * 100) / (175 * aspect)}%, ${(bt.dy * 100) / 175}%) scale(${vp.scale * bt.scale})${vp.flipX ? ' scaleX(-1)' : ''} rotate(${vp.rotation + bt.rotation}deg)`,
+      // Phase 9: vp.x/vp.y are FULL-stage px; inside the proxy scaler
+      // (factor× layout) they are multiplied by the factor so the
+      // character lands at the same spot at every quality.
+      transform: `translate(${vp.x * qualityFactor}px, ${vp.y * qualityFactor}px) translate(${(bt.dx * 100) / (175 * aspect)}%, ${(bt.dy * 100) / 175}%) scale(${vp.scale * bt.scale})${vp.flipX ? ' scaleX(-1)' : ''} rotate(${vp.rotation + bt.rotation}deg)`,
     };
   };
 
@@ -504,21 +530,35 @@ function Preview() {
           {['480p', '720p', '1080p', '1440p', '4K'].map(r => <option key={r}>{r}</option>)}
         </select>
         <span className="text-[11px] text-nx-muted">{project.width}×{project.height} · {project.fps} FPS</span>
+        <select value={previewQuality} onChange={e => setPreviewQuality(e.target.value as PreviewQuality)} data-preview-quality-select
+          className="bg-nx-panel2 border border-nx-border rounded-md text-[12px] px-2 py-1" title="Preview quality (proxy) — lowers the preview's internal render resolution to keep playback smooth on heavy projects. The project and exports are unaffected. Saved per user.">
+          <option value="full">Preview: Full</option>
+          <option value="half">Preview: 1/2</option>
+          <option value="quarter">Preview: 1/4</option>
+        </select>
         <button onClick={snapshot} className="p-1.5 rounded-md hover:bg-nx-panel3" title="Snapshot — save the current video frame as a PNG"><CameraIcon size={17} /></button>
         <div className="flex-1" />
         <span className="px-3 py-1.5 rounded-[9px] text-[12px] font-semibold text-white flex items-center gap-1.5 shadow-[0_4px_14px_rgba(124,58,237,.45)]" style={{ background: 'linear-gradient(135deg,#5B21B6,#3B0F8F)' }}><Play size={13} /> Preview</span>
         <button onClick={fullscreen} className="px-2.5 py-1.5 rounded-[9px] bg-nx-panel3 text-[12px] flex items-center gap-1 hover:bg-[#2C3570]"><Maximize size={15} /> Full Screen</button>
       </div>
       <div ref={wrapRef} className="flex-1 flex items-center justify-center bg-black/40 px-3 min-h-[220px]">
-        <div className="relative bg-[#141038] overflow-hidden rounded-md shadow-2xl" style={{ aspectRatio: `${project.width}/${project.height}`, maxHeight: '100%', width: 'min(100%, calc((100vh - 430px) * 16 / 9))', minWidth: 320 }}>
+        <div data-preview-stage data-quality={previewQuality} className="relative bg-[#141038] overflow-hidden rounded-md shadow-2xl" style={{ aspectRatio: `${project.width}/${project.height}`, maxHeight: '100%', width: 'min(100%, calc((100vh - 430px) * 16 / 9))', minWidth: 320 }}>
+          {/* Phase 9 proxy scaling: at Half/Quarter the whole stage is
+              laid out at factor× size and upscaled by CSS transform, so
+              every layer (DOM + the Pixi canvas, which sizes to its
+              host) genuinely rasterises at the lower resolution while
+              the on-screen frame size never changes. */}
+          <div data-preview-scaler style={qualityFactor < 1
+            ? { position: 'absolute', left: 0, top: 0, width: `${qualityFactor * 100}%`, height: `${qualityFactor * 100}%`, transform: `scale(${1 / qualityFactor})`, transformOrigin: '0 0' }
+            : { position: 'absolute', inset: 0 }}>
           <PixiCharacterStage onStateChange={setPixiState} />
           {videoClip && assetOf(videoClip) && (() => { const vp = sampleTransformProps(videoClip, playhead); const fx = clipEffectsOf(videoClip); return (
             <video ref={videoRef} src={assetUrl(assetOf(videoClip)!)} className="absolute inset-0 w-full h-full object-contain"
-              style={{ transform: `translate(${vp.x}px, ${vp.y}px) scale(${vp.scale}) rotate(${vp.rotation}deg)`, opacity: vp.opacity, filter: cssFilterFor(fx) || undefined, clipPath: cssClipPathFor(fx) || undefined }} />
+              style={{ transform: `translate(${vp.x * qualityFactor}px, ${vp.y * qualityFactor}px) scale(${vp.scale}) rotate(${vp.rotation}deg)`, opacity: vp.opacity, filter: cssFilterFor(fx) || undefined, clipPath: cssClipPathFor(fx) || undefined }} />
           ); })()}
           {!videoClip && imageClip && assetOf(imageClip) && (() => { const ip = sampleTransformProps(imageClip, playhead); return (
             <FxImg clip={imageClip} asset={assetOf(imageClip)!} className="absolute inset-0 w-full h-full object-cover"
-              style={{ opacity: ip.opacity, transform: `translate(${ip.x}px, ${ip.y}px) scale(${ip.scale}) rotate(${ip.rotation}deg)` }} />
+              style={{ opacity: ip.opacity, transform: `translate(${ip.x * qualityFactor}px, ${ip.y * qualityFactor}px) scale(${ip.scale}) rotate(${ip.rotation}deg)` }} />
           ); })()}
           <TransitionLayer project={project} playhead={playhead} playing={playing} />
           {!videoClip && charClips.map(c => assetOf(c) ? (
@@ -546,20 +586,25 @@ function Preview() {
             );
             return <>{ghost(prev, 'prev')}{ghost(next, 'next')}</>;
           })()}
+          {textClips.map(c => (
+            <div key={c.id} className="absolute left-0 right-0 bottom-[8%] text-center pointer-events-none px-4"
+              style={{ opacity: c.properties.opacity, zIndex: 5, transform: `translate(${c.properties.x * qualityFactor}px, ${c.properties.y * qualityFactor}px) scale(${c.properties.scale}) rotate(${c.properties.rotation}deg)` }}>
+              {/* fontSize is px-authored: × factor inside the proxy scaler (Phase 9) so captions keep their on-screen size at every quality. */}
+              <span style={{ fontSize: Math.max(14 * qualityFactor, c.properties.fontSize * 0.45 * qualityFactor), color: c.properties.color, fontFamily: c.properties.fontFamily, textShadow: '0 2px 8px rgba(0,0,0,.7)', fontWeight: 700 }}>{c.properties.text}</span>
+            </div>
+          ))}
+          {audioClip && assetOf(audioClip) && <audio ref={audioRef} src={assetUrl(assetOf(audioClip)!)} />}
+          </div>
+          {/* Empty-stage note is UI chrome, not content: it lives
+              OUTSIDE the proxy scaler so its px sizes never inflate
+              at Half/Quarter quality (Phase 9). */}
           {!videoClip && !imageClip && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center text-nx-muted gap-2 p-6 text-center">
+            <div className="absolute inset-0 flex flex-col items-center justify-center text-nx-muted gap-2 p-6 text-center pointer-events-none" style={{ zIndex: 6 }}>
               <Film size={34} />
               <p className="text-[13px]">{project.clips.length === 0 ? 'Empty timeline — import media and click an asset to add it, or add a Text clip.' : 'No video or image clip at the playhead.'}</p>
             </div>
           )}
-          {textClips.map(c => (
-            <div key={c.id} className="absolute left-0 right-0 bottom-[8%] text-center pointer-events-none px-4"
-              style={{ opacity: c.properties.opacity, zIndex: 5, transform: `translate(${c.properties.x}px, ${c.properties.y}px) scale(${c.properties.scale}) rotate(${c.properties.rotation}deg)` }}>
-              <span style={{ fontSize: Math.max(14, c.properties.fontSize * 0.45), color: c.properties.color, fontFamily: c.properties.fontFamily, textShadow: '0 2px 8px rgba(0,0,0,.7)', fontWeight: 700 }}>{c.properties.text}</span>
-            </div>
-          ))}
-          {audioClip && assetOf(audioClip) && <audio ref={audioRef} src={assetUrl(assetOf(audioClip)!)} />}
-          {selectedClipId && <div className="absolute top-2 left-2 text-[10px] bg-black/60 rounded px-1.5 py-0.5">Selected clip properties → right panel</div>}
+          {selectedClipId && <div className="absolute top-2 left-2 text-[10px] bg-black/60 rounded px-1.5 py-0.5 z-10">Selected clip properties → right panel</div>}
         </div>
       </div>
       <div className="px-3 py-2 flex flex-col gap-1.5">
@@ -1710,7 +1755,7 @@ function EffectsPanel() {
           <p className="text-[10.5px] text-nx-muted leading-relaxed">Pan: −1 = full left, +1 = full right. Applied exactly in export (stereotools) and in the Audio Studio audition player (StereoPannerNode).</p>
         </div>
       )}
-      {clip.type === 'character' && <p className="text-[10.5px] text-nx-muted leading-relaxed">Character timing (speed/reverse) is driven by the keyframe animation system, so timing effects are offered on media clips instead. Colour, blur, chroma and mask above apply to this character's sprite in the preview; character layers are not part of the export sequence yet (Phase 9).</p>}
+      {clip.type === 'character' && <p className="text-[10.5px] text-nx-muted leading-relaxed">Character timing (speed/reverse) is driven by the keyframe animation system, so timing effects are offered on media clips instead. Colour, blur and chroma above apply to this character's sprite in the preview AND are baked into exports (Phase 9: character layers render into the exported video with their transform + pose keyframes, sampled in ≤0.5 s steps). Shape masks stay preview-only.</p>}
       {clip.type === 'text' && <p className="text-[10.5px] text-nx-muted leading-relaxed">Text clips are styled in the Properties tab (font, size, colour) and burned into the export with drawtext.</p>}
       {clip.type === 'effect' && <p className="text-[10.5px] text-nx-muted leading-relaxed">Effect-track clips are timeline markers in the current engine — they do not composite yet, so clip effects do not apply to them.</p>}
       <button onClick={() => { updateClipEffects(clip.id, { brightness: 0, contrast: 1, saturation: 1, blur: 0, chromaKey: null, speed: 1, reverse: false, mask: null }); if (clip.type === 'audio') updateClipProps(clip.id, { fadeIn: 0, fadeOut: 0, pan: 0 }); }}
@@ -1954,6 +1999,47 @@ function SettingsView() {
     <div className="flex-1 overflow-y-auto p-6">
       <h1 className="text-xl font-bold">Application Settings</h1>
       <div className="nx-panel mt-4 max-w-[560px]"><SettingsPanel /></div>
+      <div className="nx-panel mt-4 max-w-[560px]"><PerformancePanel /></div>
+    </div>
+  );
+}
+
+/** Phase 9 — Performance dashboard. Every number is MEASURED: the
+ * preview FPS comes from the preview's own rAF meter, project stats
+ * from the live project object, export figures from the export
+ * runtime's records, and memory from performance.memory where the
+ * platform exposes it ('n/a' where it does not — never invented). */
+function PerformancePanel() {
+  const { project, previewFps, previewQuality, exportRt } = useStore();
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setTick(t => t + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const summary = summarizeProject(project);
+  const mem = (performance as unknown as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory;
+  const last = exportRt.history[0];
+  const rows: [string, string][] = [
+    ['Preview FPS (measured, 1 s window)', previewFps > 0 ? String(previewFps) : 'n/a'],
+    ['Preview quality (proxy)', `${previewQuality} — internal raster ×${PREVIEW_QUALITY_FACTORS[previewQuality]}`],
+    ['Project duration', formatDuration(summary.durationSec)],
+    ['Clips / tracks / assets', `${summary.clips} / ${summary.tracks} / ${summary.assets}`],
+    ['Characters / keyframes', `${summary.characters} / ${summary.keyframes}`],
+    ['JS heap used', mem ? formatBytes(mem.usedJSHeapSize) : 'n/a'],
+    ['JS heap limit', mem ? formatBytes(mem.jsHeapSizeLimit) : 'n/a'],
+    ['Last export', last ? `${last.format} · media ${formatDuration(last.durationSec)} · render took ${formatDuration(exportRt.elapsedSec)} · ${new Date(last.at).toLocaleString()}` : 'No export yet this session'],
+    ['Last export file', last ? last.outputPath : 'n/a'],
+  ];
+  return (
+    <div className="p-4 flex flex-col gap-2" data-performance-panel>
+      <div className="font-semibold text-[13px]">Performance</div>
+      {rows.map(([k, v]) => (
+        <div key={k} className="flex items-center justify-between gap-3 text-[12.5px]">
+          <span className="text-nx-muted">{k}</span>
+          <span className="tabular-nums text-right truncate" data-perf-row={k}>{v}</span>
+        </div>
+      ))}
+      <p className="text-[11px] text-nx-muted leading-relaxed">FPS is counted from the preview's real render loop; memory is the renderer's JS heap as reported by the platform (desktop builds also include native/Electron memory outside this heap, which the renderer cannot see — shown as-is rather than estimated).</p>
     </div>
   );
 }

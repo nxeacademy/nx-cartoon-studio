@@ -49,3 +49,31 @@ Proxy preview resolutions, cache management, performance dashboard expansion, cr
 
 ## Phase 10 — Release ⬜
 Windows regression pass, NSIS + portable build on Windows, docs/manual, sample project.
+
+## UI Rebuild Pass — 2026-12-03 ✅
+Boss rejected the first UI (flat, muted, empty, wrong gradients). This pass:
+- [x] Design tokens re-sampled from the reference image pixel data (docs/UI_TOKENS.md)
+      and rebuilt: indigo gradient app background, lighter glowing panels, vivid
+      gradient+glow buttons (Import/Generate/Export/Test Connection/nav pills)
+- [x] Editor restructured to the reference layout: full-height right column with
+      NVIDIA AI panel on top and Export Video + Export Settings below it (beside
+      the timeline), Properties as a collapsible section
+- [x] Timeline track colours from samples: violet Character, teal Text, deep-blue
+      Audio with bright-cyan waveform, magenta-violet Effects with sparkles,
+      Video filmstrip thumbnails, cyan playhead
+- [x] Seeded real sample project ("MyCartoonProject — Sample") on first run:
+      generated cartoon assets in src/renderer/public/sample-assets/ (village_bg,
+      boy, girl, tree, scene, bg_music.mp3, effect.mp4) wired as editable clips
+      across all 5 tracks (~30 s), playhead at 00:14
+- [x] QA: side-by-side screenshot comparison vs reference in the goal QA folder
+
+## Master Prompt feature status (honest, 2026-12-03)
+Done: app shell + all 12 module nav items, project engine (.nxcs, autosave,
+recovery, recent index), media import/probe/thumbnails, multitrack timeline
+editing, preview compositing, properties, FFmpeg export + ffprobe validation,
+NVIDIA key storage + real connection test + scene-plan generation, animation
+engine (43 presets, blink, lip-sync), custom icon set, sample project.
+In progress: NVIDIA full AI (per-task models, usage history, streaming),
+Auto Edit full pipeline. Not started: Character Studio (Ph.4), 3D Scene
+Builder, Documentary mode, advanced audio/effects, templates, optimization
+dashboard expansion (Ph.9), Windows release build + manual (Ph.10).

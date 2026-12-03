@@ -3,6 +3,7 @@ import type { Asset, Clip, Project } from '@shared/types';
 import { createEmptyProject, defaultProperties, uid } from '@shared/types';
 import { History, clampTrim, moveClip, splitClip } from '@shared/timeline';
 import { bridge } from './bridge';
+import { createSampleProject } from './sampleProject';
 
 export type ViewKey = 'home' | 'ai-director' | 'characters' | 'animation' | 'scenes' | 'editor' | 'audio' | 'assets' | 'templates' | 'export' | 'nvidia' | 'settings';
 
@@ -53,8 +54,8 @@ export const useStore = create<State>((set, get) => {
   };
   return {
     view: 'editor',
-    project: createEmptyProject('MyCartoonProject'),
-    selectedClipId: null, clipboard: null, playhead: 0, playing: false, pxPerSec: 28,
+    project: createSampleProject(),
+    selectedClipId: null, clipboard: null, playhead: 14, playing: false, pxPerSec: 28,
     dirty: false, notice: null, canUndo: false, canRedo: false,
     setView: v => set({ view: v }),
     setNotice: n => set({ notice: n }),

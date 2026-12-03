@@ -665,7 +665,15 @@ function NvidiaPanel({ compact }: { compact?: boolean }) {
       )}
       {ai.lastTest && <p className={`text-[11.5px] leading-relaxed ${ai.lastTest.ok ? 'text-green-300' : 'text-red-300'}`}>{ai.lastTest.message}<br /><span className="text-nx-muted">{new Date(ai.lastTest.at).toLocaleString()}</span></p>}
       <label className="text-[12px] text-nx-muted">Model</label>
-      <input value={ai.model} onChange={e => setAi({ ...ai, model: e.target.value })} onBlur={() => save({ model: ai.model })} className="nx-field rounded-lg px-2.5 py-[7px] text-[12.5px] w-full" />
+      <input value={ai.model} onChange={e => setAi({ ...ai, model: e.target.value })} onBlur={() => save({ model: ai.model })} list="nx-model-quickpicks" className="nx-field rounded-lg px-2.5 py-[7px] text-[12.5px] w-full" />
+      <datalist id="nx-model-quickpicks">
+        <option value="nvidia/nemotron-3-ultra-550b-a55b">Recommended — NVIDIA flagship (default)</option>
+        <option value="moonshotai/kimi-k3.1-pro">Kimi K3.1 Pro — 1M context, structured output</option>
+        <option value="nvidia/nemotron-3.5-lightning-30b-a3b">Nemotron 3.5 Lightning — fast</option>
+        <option value="mistralai/mistral-large-4-1t-a52b">Mistral Large 4</option>
+        <option value="z-ai/glm-5.3-flash">GLM 5.3 Flash</option>
+      </datalist>
+      <p className="text-[10.5px] text-nx-muted leading-relaxed -mt-1">Quick picks verified live on NVIDIA's API (Dec 2026). Any custom model id can still be typed in.</p>
       <label className="text-[12px] text-nx-muted">Base URL</label>
       <input value={ai.baseUrl} onChange={e => setAi({ ...ai, baseUrl: e.target.value })} onBlur={() => save({ baseUrl: ai.baseUrl })} className="nx-field rounded-lg px-2.5 py-[7px] text-[12px] w-full" />
       </>)}

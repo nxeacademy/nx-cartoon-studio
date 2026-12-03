@@ -100,7 +100,7 @@ function webBridge(): NxBridge {
     async fileUrl(p) { return p; },
     async aiGetSettings() {
       const s = JSON.parse(localStorage.getItem(LS_AI) || 'null') as AiSettings | null;
-      return s || { baseUrl: 'https://integrate.api.nvidia.com/v1', model: 'meta/llama-3.3-70b-instruct', hasKey: !!sessionStorage.getItem('nx-key'), toggles: { autoScript: true, autoCharacters: true, autoScenes: true, autoAnimation: false, autoEdit: true }, lastTest: null, timeoutMs: 30000, retries: 2 };
+      return s || { baseUrl: 'https://integrate.api.nvidia.com/v1', model: 'nvidia/nemotron-3-ultra-550b-a55b', hasKey: !!sessionStorage.getItem('nx-key'), toggles: { autoScript: true, autoCharacters: true, autoScenes: true, autoAnimation: false, autoEdit: true }, lastTest: null, timeoutMs: 30000, retries: 2 };
     },
     async aiSaveSettings(s, key) {
       const cur = await this.aiGetSettings();

@@ -6,6 +6,58 @@ export interface ClipProperties {
   x: number; y: number; scale: number; rotation: number; opacity: number;
   volume: number; text: string; fontSize: number; color: string; fontFamily: string;
   flipX?: boolean;
+  /* Phase 8 audio mixing (audio clips; surfaced in the Audio Studio):
+   * fadeIn/fadeOut in seconds (0 = no fade), pan -1 (full left) .. 1
+   * (full right). Applied in the preview (gain ramps) and in export
+   * (afade / stereotools). Absent = defaults (0 / 0 / 0). */
+  fadeIn?: number;
+  fadeOut?: number;
+  pan?: number;
+}
+
+/* ---------------- Phase 8: clip effects, transitions, groups ----------------
+ * Effects live ON the clip (Clip.effects) so they persist in the .nxcs
+ * file and are read identically by the preview (CSS/Pixi approximations)
+ * and the FFmpeg export graph (the exact filters). clipEffectsOf() in
+ * shared/effects.ts normalises absent/legacy values to the defaults. */
+
+export interface ClipChromaKey {
+  enabled: boolean;
+  /** Key colour as #RRGGBB. */
+  color: string;
+  /** 0..100 — higher keys a wider band around the colour. */
+  tolerance: number;
+}
+
+export interface ClipMask {
+  shape: 'rectangle' | 'ellipse';
+  /** Geometry as % of the frame: x/y = top-left, width/height = size. */
+  x: number; y: number; width: number; height: number;
+}
+
+export interface ClipEffects {
+  /** -1..1, default 0. */
+  brightness: number;
+  /** 0..2, default 1. */
+  contrast: number;
+  /** 0..3, default 1. */
+  saturation: number;
+  /** Gaussian blur sigma 0..40, default 0 (off). */
+  blur: number;
+  chromaKey: ClipChromaKey | null;
+  /** 0.25..4, default 1. */
+  speed: number;
+  reverse: boolean;
+  mask: ClipMask | null;
+}
+
+export type TransitionType = 'fade' | 'dissolve' | 'slide-left' | 'wipe';
+
+/** A transition INTO a clip from the previous clip in the video sequence,
+ * stored on the FOLLOWING clip (Clip.transitionIn). Duration in seconds. */
+export interface ClipTransition {
+  type: TransitionType;
+  duration: number;
 }
 
 export interface Keyframe { id: string; time: number; property: string; value: number; easing: string; }
@@ -19,6 +71,14 @@ export interface Clip {
    * project.characters, so the same character keeps one identity (palette,
    * views, expressions, versions) across every scene/clip that references it. */
   characterId?: string | null;
+  /** Phase 8: per-clip effects (see ClipEffects). Absent = all defaults. */
+  effects?: ClipEffects | null;
+  /** Phase 8: transition into this clip from the previous clip in the
+   * video sequence (export: FFmpeg xfade; preview: composited blend). */
+  transitionIn?: ClipTransition | null;
+  /** Phase 8: compound/group id — clips sharing a groupId move, trim
+   * (block edges) and delete as one unit. Absent/null = ungrouped. */
+  groupId?: string | null;
 }
 
 export interface Track {
@@ -104,6 +164,9 @@ export interface ProjectSettings {
   aspectRatio: string; resolutionLabel: string; exportFormat: string;
   exportQuality: string; autoOpenFolder: boolean;
   exportAudioBitrate?: string;
+  /** Phase 8: project master volume 0..1.5 (Audio Studio mixer).
+   * Applied in the preview and as a final gain stage in export. */
+  masterVolume?: number;
 }
 
 /* ---------------- AI Director (Phase 7) ----------------
@@ -200,6 +263,60 @@ export interface DirectorSession {
   updatedAt: string;
 }
 
+/* ---------------- Documentary mode (Phase 8) ----------------
+ * The Documentary session lives inside the project (same extension-field
+ * pattern as the Director session): a narration script split into scenes,
+ * each scene carrying a narration audio asset, a B-roll asset and a
+ * lower-third caption. "Build timeline" turns it into ordinary editable
+ * clips (video + audio + text tracks, layers separate). The logic lives
+ * in src/shared/documentary.ts. */
+
+export interface DocumentaryScene {
+  id: string;
+  title: string;
+  /** This scene's narration text (a segment of the script). */
+  narration: string;
+  /** Audio asset id of the placed narration (recorded or TTS-generated),
+   * or null — a scene without one still builds B-roll + lower-third and
+   * is reported, never silently given a fake voice. */
+  narrationAssetId: string | null;
+  /** Image/video asset id for the B-roll slot, or null. */
+  brollAssetId: string | null;
+  /** Lower-third caption text ('' = fall back to the scene title). */
+  lowerThird: string;
+  /** Scene duration in seconds. When a narration asset is placed this is
+   * its real duration; otherwise an estimate from the narration text
+   * (estimateSpeechDuration) — the UI labels estimates as estimates. */
+  durationSec: number;
+  /** Clip ids this scene produced at the last build. */
+  builtClipIds: string[];
+}
+
+export interface DocumentarySession {
+  /** The full narration script (source of truth for "split into scenes"). */
+  script: string;
+  scenes: DocumentaryScene[];
+  /** Set when Build Timeline has run at least once. */
+  builtAt: string | null;
+  updatedAt: string;
+}
+
+/* ---------------- TTS provider (Phase 8) ----------------
+ * Consent-based text-to-speech via a user-configured OpenAI-compatible
+ * /audio/speech endpoint. The API key is stored exactly like the NVIDIA
+ * key (safeStorage in the desktop app) and NEVER inside project files.
+ * Until baseUrl + key + model + voice are all set, generation is blocked
+ * with setup instructions — the app never synthesises a fake voice. */
+
+export interface TtsSettings {
+  baseUrl: string;
+  model: string;
+  voice: string;
+  /** 'wav' | 'mp3' | 'opus' — sent as response_format. */
+  format: string;
+  hasKey: boolean;
+}
+
 export interface Project {
   id: string; name: string; width: number; height: number; fps: number;
   tracks: Track[]; clips: Clip[]; assets: Asset[]; characters: CharacterProfile[];
@@ -207,6 +324,9 @@ export interface Project {
   /** AI Director pipeline session (Phase 7) — extension field persisted in
    * project.json inside the .nxcs file. Absent/null in pre-Phase-7 files. */
   director?: DirectorSession | null;
+  /** Documentary session (Phase 8) — extension field, same pattern.
+   * Absent/null in pre-Phase-8 files. */
+  documentary?: DocumentarySession | null;
 }
 
 export interface RecentProject { id: string; name: string; filePath: string; updatedAt: string; }
@@ -267,8 +387,8 @@ export interface ExportProgress { percent: number; stage: string; timeSec: numbe
 export const FEATURE_FLAGS = {
   characterStudio: { phase: 4, enabled: true, label: 'Character Studio (profiles, turnaround views, chroma-key cutout, expressions/poses, version history)' },
   animationEngine: { phase: 5, enabled: true, label: 'Animation Engine (keyframes, presets, facial, lip-sync) — delivered by src/features/animation' },
-  documentaryMode: { phase: 8, enabled: false, label: 'Documentary Mode' },
-  audioStudioAdvanced: { phase: 8, enabled: false, label: 'Advanced Audio Studio (EQ, TTS providers)' },
+  documentaryMode: { phase: 8, enabled: true, label: 'Documentary Mode (narration script, B-roll scenes, lower-thirds, build timeline)' },
+  audioStudioAdvanced: { phase: 8, enabled: true, label: 'Audio Studio (recording, mixing, waveforms, TTS provider)' },
   templatesMarketplace: { phase: 8, enabled: false, label: 'Template Library' },
 } as const;
 

@@ -6,8 +6,9 @@ import { spawn, ChildProcess } from 'node:child_process';
 import JSZip from 'jszip';
 import { ffmpegBin, ffprobeBin } from './ffmpegPath';
 import { buildExportArgs } from './exportGraph';
-import type { Project, Asset, AiSettings, AiHistoryEntry, ExportOptions } from '../shared/types';
+import type { Project, Asset, AiSettings, AiHistoryEntry, ExportOptions, TtsSettings } from '../shared/types';
 import { pathToFileUrl } from '../shared/fileUrl';
+import { generateSpeech, normalizeTtsSettings } from '../shared/tts';
 import {
   appendHistory, fetchWithPolicy, makeHistoryEntry, normalizeAiSettings, parseModelsList,
   resolveTaskConfig, runChatCompletion, summarizePrompt, type AiTaskId,
@@ -462,6 +463,73 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('ai:get-history', () => loadHistory());
   ipcMain.handle('ai:clear-history', () => { writeJson(historyFile(), []); return []; });
+
+  // ----- TTS provider (Phase 8) -----
+  // Consent-based narration: the user configures their own OpenAI-compatible
+  // /audio/speech endpoint; the key is safeStorage-encrypted exactly like
+  // the NVIDIA key and never enters project files. Unconfigured → the
+  // shared core throws a config error naming what's missing (blocked,
+  // never faked).
+  const ttsSettingsFile = () => path.join(userData(), 'tts-settings.json');
+  const ttsKeyFile = () => path.join(userData(), 'tts-key.enc');
+  const getTtsKey = (): string | null => {
+    try {
+      if (!fs.existsSync(ttsKeyFile())) return null;
+      const buf = fs.readFileSync(ttsKeyFile());
+      if (safeStorage.isEncryptionAvailable()) return safeStorage.decryptString(buf);
+      return buf.toString('utf8');
+    } catch { return null; }
+  };
+  const setTtsKey = (key: string) => {
+    if (!key) { try { fs.unlinkSync(ttsKeyFile()); } catch { /* noop */ } return; }
+    const buf = safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(key) : Buffer.from(key, 'utf8');
+    fs.mkdirSync(userData(), { recursive: true });
+    fs.writeFileSync(ttsKeyFile(), buf);
+  };
+  const loadTtsSettings = (): TtsSettings => normalizeTtsSettings(readJson<Partial<TtsSettings> | null>(ttsSettingsFile(), null), fs.existsSync(ttsKeyFile()));
+  ipcMain.handle('tts:get-settings', () => loadTtsSettings());
+  ipcMain.handle('tts:save-settings', (_e, s: Partial<TtsSettings>, key?: string) => {
+    const merged = normalizeTtsSettings({ ...loadTtsSettings(), ...s }, fs.existsSync(ttsKeyFile()));
+    const stored = { ...merged }; delete (stored as Partial<TtsSettings>).hasKey;
+    writeJson(ttsSettingsFile(), stored);
+    if (typeof key === 'string') setTtsKey(key);
+    return loadTtsSettings();
+  });
+  ipcMain.handle('tts:generate', async (_e, text: string) => {
+    try {
+      const settings = loadTtsSettings();
+      const out = await generateSpeech(fetch as never, settings, getTtsKey(), String(text || ''));
+      const dir = path.join(userData(), 'tts');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, `narration-${Date.now()}.${out.ext}`);
+      fs.writeFileSync(file, Buffer.from(out.bytes));
+      const asset = await importOne(file);
+      asset.name = `Narration (TTS) — ${new Date().toLocaleTimeString()}.${out.ext}`;
+      return { ok: true, asset };
+    } catch (e) { return { ok: false, message: (e as Error).message }; }
+  });
+  // ----- microphone recording save (Phase 8) -----
+  // The renderer records with MediaRecorder; the bytes land here and
+  // become a real media asset (probed, thumbnailed) like any import.
+  ipcMain.handle('media:save-recording', async (_e, name: string, mime: string, data: ArrayBuffer) => {
+    try {
+      const ext = (mime || '').includes('wav') ? 'wav' : (mime || '').includes('mp4') ? 'm4a' : (mime || '').includes('ogg') ? 'ogg' : 'webm';
+      const safe = String(name || `Recording ${new Date().toLocaleTimeString()}`).replace(/[^\w.\-]+/g, '_');
+      const dir = path.join(userData(), 'recordings');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, `${safe}-${Date.now()}.${ext}`);
+      fs.writeFileSync(file, Buffer.from(data));
+      const asset = await importOne(file);
+      // A MediaRecorder file is audio-only even when its container is
+      // .webm (which the extension map calls video) — trust the probe.
+      try {
+        const s = probeSummary(await probe(file) as Record<string, any>);
+        if (s.hasAudio && !s.hasVideo) { asset.kind = 'audio'; asset.thumbnail = null; }
+        if (s.duration > 0) asset.duration = s.duration;
+      } catch { /* keep importOne's values */ }
+      return { ok: true, asset };
+    } catch (e) { return { ok: false, message: (e as Error).message }; }
+  });
 
   // ----- export IPC -----
   ipcMain.handle('export:pick-output', async (_e, name: string, format?: string) => {

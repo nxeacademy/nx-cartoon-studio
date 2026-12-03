@@ -1,8 +1,9 @@
-import type { AiHistoryEntry, AiSettings, AiTokenUsage, Asset, Project, RecentProject } from '@shared/types';
+import type { AiHistoryEntry, AiSettings, AiTokenUsage, Asset, Project, RecentProject, TtsSettings } from '@shared/types';
 import {
   appendHistory, fetchWithPolicy, makeHistoryEntry, normalizeAiSettings,
   parseModelsList, resolveTaskConfig, runChatCompletion, type AiTaskId, type ChatMessage,
 } from '@shared/ai';
+import { generateSpeech, normalizeTtsSettings } from '@shared/tts';
 
 export interface AiChatResult { ok: boolean; message?: string; text?: string; usage?: AiTokenUsage; stopped?: boolean }
 export interface AiChatHandle { promise: Promise<AiChatResult>; stop(): void }
@@ -34,6 +35,12 @@ export interface NxBridge {
   aiChatStream(req: { task: AiTaskId; prompt: string }, onDelta: (d: string) => void): AiChatHandle;
   aiGetHistory(): Promise<AiHistoryEntry[]>;
   aiClearHistory(): Promise<AiHistoryEntry[]>;
+  /** Phase 8: TTS provider (user-configured /audio/speech endpoint). */
+  ttsGetSettings(): Promise<TtsSettings>;
+  ttsSaveSettings(s: Partial<TtsSettings>, key?: string): Promise<TtsSettings>;
+  ttsGenerate(text: string): Promise<{ ok: boolean; message?: string; asset?: Asset }>;
+  /** Phase 8: persist a MediaRecorder blob as a real media asset. */
+  mediaSaveRecording(name: string, blob: Blob): Promise<{ ok: boolean; message?: string; asset?: Asset }>;
   exportPickOutput(name: string, format?: string): Promise<{ ok: boolean; path?: string }>;
   exportStart(p: Project, opts: unknown): Promise<{ ok: boolean; message: string; outputPath?: string; probe?: unknown }>;
   exportCancel(): Promise<{ ok: boolean; message?: string }>;
@@ -197,6 +204,46 @@ function webBridge(): NxBridge {
     },
     async aiGetHistory() { return webHistory(); },
     async aiClearHistory() { localStorage.removeItem(LS_HISTORY); return []; },
+    async ttsGetSettings() {
+      const raw = JSON.parse(localStorage.getItem('nx-tts-settings') || 'null') as Partial<TtsSettings> | null;
+      return normalizeTtsSettings(raw, !!sessionStorage.getItem('nx-tts-key'));
+    },
+    async ttsSaveSettings(s, key) {
+      const cur = await this.ttsGetSettings();
+      const next = normalizeTtsSettings({ ...cur, ...s }, cur.hasKey);
+      if (typeof key === 'string') { if (key) sessionStorage.setItem('nx-tts-key', key); else sessionStorage.removeItem('nx-tts-key'); }
+      const stored = { ...next }; delete (stored as Partial<TtsSettings>).hasKey;
+      localStorage.setItem('nx-tts-settings', JSON.stringify(stored));
+      return normalizeTtsSettings(next, !!sessionStorage.getItem('nx-tts-key'));
+    },
+    async ttsGenerate(text) {
+      // Web shim: the SAME shared core the desktop main process runs,
+      // with the session key. Unconfigured → the core's config error.
+      try {
+        const s = await this.ttsGetSettings();
+        const out = await generateSpeech(fetch as never, s, sessionStorage.getItem('nx-tts-key'), text);
+        const blob = new Blob([out.bytes as BlobPart], { type: out.contentType });
+        const r = await this.mediaSaveRecording(`Narration (TTS) — ${new Date().toLocaleTimeString()}`, blob);
+        if (!r.ok || !r.asset) return { ok: false, message: r.message || 'Could not store the generated audio.' };
+        return { ok: true, asset: r.asset };
+      } catch (e) { return { ok: false, message: (e as Error).message }; }
+    },
+    async mediaSaveRecording(name, blob) {
+      const url = URL.createObjectURL(blob);
+      const ext = blob.type.includes('wav') ? 'wav' : blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
+      const asset: Asset = {
+        id: Math.random().toString(36).slice(2, 10) + Date.now().toString(36), name: `${name}.${ext}`, kind: 'audio',
+        sourcePath: url, storedPath: '', duration: 0, width: 0, height: 0,
+        sizeBytes: blob.size, thumbnail: null, mime: ext,
+      };
+      asset.duration = await new Promise<number>(res => {
+        const el = document.createElement('audio');
+        el.preload = 'metadata'; el.src = url;
+        el.onloadedmetadata = () => res(isFinite(el.duration) ? el.duration : 0);
+        el.onerror = () => res(0);
+      });
+      return { ok: true, asset };
+    },
     async aiGeneratePlan() { return { ok: false, message: 'AI plan generation runs in the desktop app (key is stored securely there). In browser preview, use Test Connection only.' }; },
     async aiDirectorGenerate(task, messages) {
       // Web shim: run the SAME shared core the desktop main process runs,
@@ -273,6 +320,13 @@ export function bridge(): NxBridge {
     },
     aiGetHistory: () => call('aiGetHistory'),
     aiClearHistory: () => call('aiClearHistory'),
+    ttsGetSettings: () => call('ttsGetSettings'),
+    ttsSaveSettings: (s, k) => call('ttsSaveSettings', s, k),
+    ttsGenerate: t => call('ttsGenerate', t),
+    mediaSaveRecording: async (name, blob) => {
+      const buf = await blob.arrayBuffer();
+      return call('mediaSaveRecording', name, blob.type, buf);
+    },
     exportPickOutput: (n, f) => call('exportPickOutput', n, f),
     exportStart: (p, o) => call('exportStart', p, o),
     exportCancel: () => call('exportCancel'),

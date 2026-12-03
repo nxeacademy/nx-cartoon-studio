@@ -27,6 +27,12 @@ import type { AiSettings, Asset, Clip, Project } from '@shared/types';
 import { FEATURE_FLAGS } from '@shared/types';
 import { clipsAtTime, formatTimecode, projectDuration, sampleTransformProps } from '@shared/timeline';
 import { cssImageUrl, pathToFileUrl } from '@shared/fileUrl';
+import { clipEffectsOf, cssClipPathFor, cssFilterFor, effectiveDuration, normalizeTransition, TRANSITION_TYPES } from '@shared/effects';
+import { fadeGainAt } from '@shared/audio';
+import { useChromaUrl } from './chromaPreview';
+import AudioStudio from './AudioStudio';
+import DocumentaryStudio from './DocumentaryStudio';
+import type { ClipEffects, TransitionType } from '@shared/types';
 
 /** Top nav (Boss's FINAL float scope, 2026-12-03 correction #2): studio
  * modules are docked views; ONLY NVIDIA AI and Export open as floats. */
@@ -37,6 +43,7 @@ const NAV: { view?: string; panel?: PanelId; label: string; icon: React.ReactNod
   { view: 'animation', label: 'Animation', icon: <NavAnimationIcon size={15} /> },
   { view: 'editor', label: 'Video Editor', icon: <Film size={15} /> },
   { view: 'audio', label: 'Audio', icon: <Music size={15} /> },
+  { view: 'documentary', label: 'Documentary', icon: <Clapperboard size={15} /> },
   { view: 'assets', label: 'Asset Library', icon: <FolderOpen size={15} /> },
   { view: 'templates', label: 'Templates', icon: <LayoutTemplate size={15} /> },
   { panel: 'export', label: 'Export', icon: <Rocket size={15} /> },
@@ -267,6 +274,86 @@ function AiAutoEditPanel() {
   );
 }
 
+/* ---------------- Phase 8: FX-aware preview layers ----------------
+ * The preview applies the SAME ClipEffects the export graph reads:
+ * eq/blur via CSS filters (approximation of FFmpeg eq/gblur), shape
+ * masks via clip-path (real compositing over the layers below), chroma
+ * key via the canvas pipeline in chromaPreview.ts (stills + characters;
+ * video chroma is rendered by the export graph and labelled as such in
+ * the Effects panel), speed via playbackRate. Reverse cannot play in a
+ * browser media element — the export renders it; the panel says so. */
+
+/** An <img> layer with the clip's effects applied (chroma-processed
+ * source when keying is on, CSS filter + mask clip-path otherwise). */
+function FxImg({ clip, asset, className, style, onMouseDown, title, imgRef }: {
+  clip: Clip; asset: Asset; className?: string; style?: React.CSSProperties;
+  onMouseDown?: (e: React.MouseEvent) => void; title?: string; imgRef?: React.RefObject<HTMLImageElement>;
+}) {
+  const fx = clipEffectsOf(clip);
+  const base = assetUrl(asset);
+  const processed = useChromaUrl(base, fx);
+  const fxFilter = cssFilterFor(fx);
+  const clipPath = cssClipPathFor(fx);
+  return (
+    <img ref={imgRef} src={processed || base} alt={clip.name} className={className} title={title}
+      onMouseDown={onMouseDown}
+      style={{
+        ...style,
+        filter: [style?.filter, fxFilter].filter(Boolean).join(' ') || undefined,
+        clipPath: clipPath || undefined,
+      }} />
+  );
+}
+
+/** The video-track sequence exactly as the export graph assembles it:
+ * video/image clips on video+character tracks, sorted by start. */
+export function videoSequence(project: Project): Clip[] {
+  const trackIds = new Set(project.tracks.filter(t => t.kind === 'video' || t.kind === 'character').map(t => t.id));
+  return project.clips
+    .filter(c => trackIds.has(c.trackId) && (c.type === 'video' || c.type === 'image'))
+    .sort((a, b) => a.start - b.start);
+}
+
+/** When the playhead sits inside a transition zone (the last T seconds
+ * of clip A, where B's transitionIn lives), render B's layer over A with
+ * the transition applied — the preview twin of the export's xfade. */
+function TransitionLayer({ project, playhead, playing }: { project: Project; playhead: number; playing: boolean }) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const seq = videoSequence(project);
+  let a: Clip | undefined; let b: Clip | undefined; let progress = 0; let zoneStart = 0;
+  for (let i = 1; i < seq.length; i++) {
+    const tr = normalizeTransition(seq[i].transitionIn);
+    if (!tr) continue;
+    const prev = seq[i - 1];
+    const end = prev.start + prev.duration;
+    const t = Math.min(tr.duration, prev.duration * 0.9, seq[i].duration * 0.9);
+    if (playhead >= end - t && playhead < end) { a = prev; b = seq[i]; progress = (playhead - (end - t)) / t; zoneStart = end - t; break; }
+  }
+  const bAsset = b ? project.assets.find(x => x.id === b.assetId) : undefined;
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !b || b.type !== 'video') return;
+    const t = b.in + Math.max(0, playhead - zoneStart);
+    if (Math.abs(v.currentTime - t) > (playing ? 0.35 : 0.04)) v.currentTime = t;
+    if (playing && v.paused) void v.play().catch(() => undefined);
+    if (!playing && !v.paused) v.pause();
+    v.playbackRate = clipEffectsOf(b).speed;
+  }, [playhead, playing, b, zoneStart]);
+  if (!a || !b || !bAsset) return null;
+  const tr = normalizeTransition(b.transitionIn)!;
+  const layerStyle: React.CSSProperties = { zIndex: 1 };
+  if (tr.type === 'fade' || tr.type === 'dissolve') layerStyle.opacity = progress;
+  else if (tr.type === 'slide-left') layerStyle.transform = `translateX(${((1 - progress) * 100).toFixed(2)}%)`;
+  else if (tr.type === 'wipe') layerStyle.clipPath = `inset(0 ${((1 - progress) * 100).toFixed(2)}% 0 0)`;
+  return (
+    <div data-transition-layer={tr.type} className="absolute inset-0 pointer-events-none" style={layerStyle} aria-hidden>
+      {b.type === 'video'
+        ? <video ref={videoRef} src={assetUrl(bAsset)} muted className="absolute inset-0 w-full h-full object-contain" style={{ filter: cssFilterFor(clipEffectsOf(b)) || undefined, clipPath: cssClipPathFor(clipEffectsOf(b)) || undefined }} />
+        : <FxImg clip={b} asset={bAsset} className="absolute inset-0 w-full h-full object-cover" />}
+    </div>
+  );
+}
+
 /* ---------------- Preview ---------------- */
 function Preview() {
   const { project, playhead, playing, setPlayhead, setPlaying, setProjectSettings, selectedClipId, onionSkin } = useStore();
@@ -295,6 +382,9 @@ function Preview() {
       const vTrack = project.tracks.find(tr => tr.id === videoClip.trackId);
       v.volume = vTrack?.muted ? 0 : videoClip.properties.volume;
       v.style.opacity = String(videoClip.properties.opacity);
+      // Phase 8: clip speed drives the element's playback rate (reverse
+      // cannot play in a media element — export renders it; see panel).
+      v.playbackRate = clipEffectsOf(videoClip).speed;
     }
   }, [playhead, playing, videoClip, project]);
 
@@ -311,7 +401,14 @@ function Preview() {
     if (playing && a.paused) void a.play().catch(() => undefined);
     if (!playing && !a.paused) a.pause();
     const aTrack = project.tracks.find(tr => tr.id === audioClip.trackId);
-    a.volume = aTrack?.muted ? 0 : audioClip.properties.volume;
+    // Phase 8 mixing in the preview: clip volume × master volume × the
+    // fade gain ramp at the playhead (the export graph applies the same
+    // numbers via volume/afade filters; pan is applied by the Audio
+    // Studio's WebAudio audition player and exactly in export).
+    const master = project.settings.masterVolume ?? 1;
+    const gain = fadeGainAt(audioClip, playhead - audioClip.start, effectiveDuration(audioClip));
+    a.volume = aTrack?.muted ? 0 : Math.min(1, Math.max(0, audioClip.properties.volume * master * gain));
+    a.playbackRate = clipEffectsOf(audioClip).speed;
   }, [playhead, playing, audioClip, project]);
 
   useEffect(() => {
@@ -415,14 +512,15 @@ function Preview() {
       <div ref={wrapRef} className="flex-1 flex items-center justify-center bg-black/40 px-3 min-h-[220px]">
         <div className="relative bg-[#141038] overflow-hidden rounded-md shadow-2xl" style={{ aspectRatio: `${project.width}/${project.height}`, maxHeight: '100%', width: 'min(100%, calc((100vh - 430px) * 16 / 9))', minWidth: 320 }}>
           <PixiCharacterStage onStateChange={setPixiState} />
-          {videoClip && assetOf(videoClip) && (() => { const vp = sampleTransformProps(videoClip, playhead); return (
+          {videoClip && assetOf(videoClip) && (() => { const vp = sampleTransformProps(videoClip, playhead); const fx = clipEffectsOf(videoClip); return (
             <video ref={videoRef} src={assetUrl(assetOf(videoClip)!)} className="absolute inset-0 w-full h-full object-contain"
-              style={{ transform: `translate(${vp.x}px, ${vp.y}px) scale(${vp.scale}) rotate(${vp.rotation}deg)`, opacity: vp.opacity }} />
+              style={{ transform: `translate(${vp.x}px, ${vp.y}px) scale(${vp.scale}) rotate(${vp.rotation}deg)`, opacity: vp.opacity, filter: cssFilterFor(fx) || undefined, clipPath: cssClipPathFor(fx) || undefined }} />
           ); })()}
           {!videoClip && imageClip && assetOf(imageClip) && (() => { const ip = sampleTransformProps(imageClip, playhead); return (
-            <img src={assetUrl(assetOf(imageClip)!)} alt={imageClip.name} className="absolute inset-0 w-full h-full object-cover"
+            <FxImg clip={imageClip} asset={assetOf(imageClip)!} className="absolute inset-0 w-full h-full object-cover"
               style={{ opacity: ip.opacity, transform: `translate(${ip.x}px, ${ip.y}px) scale(${ip.scale}) rotate(${ip.rotation}deg)` }} />
           ); })()}
+          <TransitionLayer project={project} playhead={playhead} playing={playing} />
           {!videoClip && charClips.map(c => assetOf(c) ? (
             pixiState === 'ready' ? (
               <div key={c.id} data-char-hit={c.id} onMouseDown={e => onCharMouseDown(e, c)}
@@ -430,7 +528,7 @@ function Preview() {
                 className={`absolute rounded-lg cursor-move ${selectedClipId === c.id ? 'ring-2 ring-violet-300 shadow-[0_0_16px_rgba(139,92,246,.8)]' : ''}`}
                 style={{ ...charPoseStyle(c, playhead), zIndex: 4 }} />
             ) : (
-              <img key={c.id} src={thumbUrl(assetOf(c)!) || assetUrl(assetOf(c)!)} alt={c.name}
+              <FxImg key={c.id} clip={c} asset={assetOf(c)!}
                 onMouseDown={e => onCharMouseDown(e, c)}
                 title={`${c.name} — drag to move${useStore.getState().keyframeRecord ? ' (keyframe record ON: drop writes a keyframe)' : ''}`}
                 className={`absolute rounded-lg shadow-xl cursor-move ${selectedClipId === c.id ? 'ring-2 ring-violet-300 shadow-[0_0_16px_rgba(139,92,246,.8)]' : ''}`}
@@ -517,6 +615,9 @@ function Timeline() {
   const onClipMouseDown = (e: React.MouseEvent, clip: Clip) => {
     e.stopPropagation();
     if (e.button !== 0) return; // right/middle click: context menu / OS behaviour
+    // Phase 8: Ctrl/Cmd+click toggles a clip in the multi-selection used
+    // for compound grouping — it never starts a drag.
+    if (e.ctrlKey || e.metaKey) { s.toggleSelectClip(clip.id); return; }
     const track = project.tracks.find(t => t.id === clip.trackId);
     if (track?.locked) { s.setNotice(`Track "${track.name}" is locked.`); return; }
     s.select(clip.id);
@@ -649,8 +750,8 @@ function Timeline() {
                     <div key={clip.id} onMouseDown={e => onClipMouseDown(e, clip)}
                       onContextMenu={e => { e.preventDefault(); e.stopPropagation(); s.select(clip.id); setMenu({ x: e.clientX, y: e.clientY, clipId: clip.id }); }}
                       onDoubleClick={() => s.setSidePanelTab('properties')}
-                      title={`${clip.name} — drag to move, edges to trim, right-click for menu, double-click for Properties`}
-                      className={`group absolute top-[4px] h-[30px] rounded-[8px] border overflow-hidden select-none ${isDragging ? 'cursor-grabbing opacity-90 z-30 shadow-[0_10px_24px_rgba(0,0,0,.6),0_0_0_2px_rgba(255,255,255,.9)] scale-y-110' : 'transition-shadow cursor-grab'} ${s.selectedClipId === clip.id ? 'border-white z-10 shadow-[0_0_0_1.5px_rgba(255,255,255,.85),0_0_14px_rgba(139,92,246,.75)]' : 'border-white/25 shadow-[inset_0_0_0_1px_rgba(255,255,255,.12),0_1px_3px_rgba(0,0,0,.45)]'} ${track.visible ? '' : 'opacity-40'}`}
+                      title={`${clip.name} — drag to move, edges to trim, right-click for menu, double-click for Properties, Ctrl+click to multi-select${clip.groupId ? ' · part of a compound group (moves/trims/deletes as one)' : ''}`}
+                      className={`group absolute top-[4px] h-[30px] rounded-[8px] border overflow-hidden select-none ${isDragging ? 'cursor-grabbing opacity-90 z-30 shadow-[0_10px_24px_rgba(0,0,0,.6),0_0_0_2px_rgba(255,255,255,.9)] scale-y-110' : 'transition-shadow cursor-grab'} ${s.selectedClipId === clip.id ? 'border-white z-10 shadow-[0_0_0_1.5px_rgba(255,255,255,.85),0_0_14px_rgba(139,92,246,.75)]' : s.selectedIds.includes(clip.id) ? 'border-sky-300 z-10 shadow-[0_0_0_1.5px_rgba(125,211,252,.8)]' : 'border-white/25 shadow-[inset_0_0_0_1px_rgba(255,255,255,.12),0_1px_3px_rgba(0,0,0,.45)]'} ${track.visible ? '' : 'opacity-40'}`}
                       style={{ left: clip.start * pxPerSec, width: Math.max(14, clip.duration * pxPerSec), background: fills[clip.type] || '#232A5E' }}>
                       <div className="absolute left-0 top-0 bottom-0 w-[9px] cursor-ew-resize z-20 flex items-center justify-start hover:bg-white/25 rounded-l-[8px]" onMouseDown={e => onTrimDown(e, clip, 'start')}>
                         <span className={`w-[3px] h-[16px] ml-[2px] rounded bg-white/95 shadow ${s.selectedClipId === clip.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'} transition-opacity`} />
@@ -678,6 +779,7 @@ function Timeline() {
                         {clip.type === 'text' && <><Type size={13} className="shrink-0" /><span className="text-[11px] font-semibold truncate drop-shadow">{clip.properties.text || clip.name}</span></>}
                         {(clip.type === 'video' || clip.type === 'image') && <span className="text-[10px] truncate drop-shadow-[0_1px_2px_rgba(0,0,0,.9)] font-medium">{asset?.name || clip.name}</span>}
                         {clip.type === 'audio' && <span className="text-[9.5px] truncate text-sky-200/90 pl-1">{asset?.name || clip.name}</span>}
+                        {clip.groupId && <span data-group-chip="" className="ml-auto shrink-0 text-[8px] font-bold tracking-wide bg-amber-400/85 text-black rounded px-1 py-px shadow">GROUP</span>}
                       </div>
                       {clip.keyframes.length > 0 && (
                         <div className="absolute inset-x-0 bottom-0 h-[7px] pointer-events-none" aria-hidden>
@@ -738,6 +840,10 @@ function Timeline() {
               <button className={item} disabled={locked} onClick={act(() => s.cutSelected())}><Scissors size={14} className="rotate-90" /> Cut <span className="ml-auto text-nx-muted text-[11px]">Ctrl+X</span></button>
               <button className={item} disabled={locked} onClick={act(() => s.deleteSelected())}><Trash2 size={14} /> Delete <span className="ml-auto text-nx-muted text-[11px]">Del</span></button>
               <div className="h-px bg-nx-border my-1" />
+              {mClip.groupId
+                ? <button className={item} disabled={locked} onClick={act(() => s.ungroupSelected())}><Sparkles size={14} /> Ungroup compound</button>
+                : <button className={item} disabled={locked || s.selectedIds.length < 2} onClick={act(() => s.groupSelected())}><Sparkles size={14} /> Group / Compound {s.selectedIds.length < 2 ? <span className="ml-auto text-nx-muted text-[10px]">Ctrl+click 2+ clips</span> : <span className="ml-auto text-nx-muted text-[11px]">{s.selectedIds.length} clips</span>}</button>}
+              <button className={item} onClick={act(() => s.setSidePanelTab('effects'))}><Sparkles size={14} /> Effects</button>
               <button className={item} onClick={act(() => s.setSidePanelTab('properties'))}><Settings size={14} /> Properties</button>
             </div>
           </div>
@@ -1506,6 +1612,149 @@ function defaultPropertiesLocal() {
   return { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, volume: 1, text: '', fontSize: 48, color: '#ffffff', fontFamily: 'Inter, sans-serif' };
 }
 
+/* ---------------- Phase 8: Effects panel ----------------
+ * Edits the selected clip's ClipEffects — the same record the FFmpeg
+ * export graph reads, so what is set here is what renders. Parity per
+ * effect (also stated in the UI): eq/blur — preview CSS/Pixi ≈ export
+ * eq/gblur; chroma key — stills/characters preview live via the canvas
+ * pipeline, video keys in export only; speed — preview playbackRate,
+ * export setpts/atempo; reverse — export only (browsers can't play a
+ * media element backwards); masks — PREVIEW ONLY (labelled). */
+function FxSlider({ label, value, min, max, step, onChange }: { label: string; value: number; min: number; max: number; step: number; onChange: (n: number) => void }) {
+  return (
+    <label className="flex items-center gap-2 text-[11.5px] text-nx-muted">
+      <span className="w-[74px] shrink-0">{label}</span>
+      <input type="range" min={min} max={max} step={step} value={value} onChange={e => onChange(parseFloat(e.target.value))} className="flex-1 accent-[#7C3AED] min-w-0" />
+      <input type="number" min={min} max={max} step={step} value={Number(value.toFixed(2))} onChange={e => onChange(parseFloat(e.target.value) || 0)} className="w-[58px] bg-nx-panel2 border border-nx-border rounded-md px-1.5 py-0.5 text-white text-[11.5px]" />
+    </label>
+  );
+}
+
+function EffectsPanel() {
+  const { project, selectedClipId, updateClipEffects, updateClipProps } = useStore();
+  const clip = project.clips.find(c => c.id === selectedClipId);
+  if (!clip) return <p className="text-[12.5px] text-nx-muted leading-relaxed">Select a clip on the timeline to edit its effects. Effects are stored on the clip and rendered by the export — brightness/contrast/saturation, blur, chroma key, speed, reverse and masks.</p>;
+  const fx = clipEffectsOf(clip);
+  const set = (patch: Partial<ClipEffects>) => updateClipEffects(clip.id, patch);
+  const visual = clip.type === 'video' || clip.type === 'image' || clip.type === 'character';
+  const timed = clip.type === 'video' || clip.type === 'image' || clip.type === 'audio';
+  const ck = fx.chromaKey;
+  const mask = fx.mask;
+  return (
+    <div className="flex flex-col gap-2.5" data-testid="effects-panel">
+      <div className="font-semibold text-[13px] truncate">{clip.name} <span className="text-nx-muted font-normal">({clip.type})</span></div>
+      {visual && (
+        <>
+          <div className="flex flex-col gap-1.5">
+            <div className="font-semibold text-[12px]">Colour & blur</div>
+            <FxSlider label="Brightness" value={fx.brightness} min={-1} max={1} step={0.01} onChange={n => set({ brightness: n })} />
+            <FxSlider label="Contrast" value={fx.contrast} min={0} max={2} step={0.01} onChange={n => set({ contrast: n })} />
+            <FxSlider label="Saturation" value={fx.saturation} min={0} max={3} step={0.01} onChange={n => set({ saturation: n })} />
+            <FxSlider label="Blur" value={fx.blur} min={0} max={40} step={0.5} onChange={n => set({ blur: n })} />
+          </div>
+          <div className="border-t border-nx-border pt-2.5 flex flex-col gap-1.5">
+            <label className="flex items-center gap-2 text-[12px] font-semibold cursor-pointer">
+              <input type="checkbox" checked={!!ck?.enabled} onChange={e => set({ chromaKey: { enabled: e.target.checked, color: ck?.color || '#00ff00', tolerance: ck?.tolerance ?? 30 } })} className="accent-[#7C3AED] w-[14px] h-[14px]" />
+              Chroma key (green screen)
+            </label>
+            {ck?.enabled && (
+              <>
+                <label className="flex items-center justify-between gap-2 text-[11.5px] text-nx-muted">Key colour
+                  <input type="color" value={ck.color} onChange={e => set({ chromaKey: { ...ck, color: e.target.value } })} className="w-[86px] h-[28px] bg-nx-panel2 border border-nx-border rounded-md" /></label>
+                <FxSlider label="Tolerance" value={ck.tolerance} min={0} max={100} step={1} onChange={n => set({ chromaKey: { ...ck, tolerance: n } })} />
+              </>
+            )}
+            <p className="text-[10.5px] text-nx-muted leading-relaxed">{clip.type === 'video'
+              ? 'Video chroma key is rendered by the export (FFmpeg chromakey) — the preview does not key playing video per-frame.'
+              : 'Keyed live in the preview (canvas chroma pipeline) and in the export; keyed areas render over black in the export sequence.'}</p>
+          </div>
+          <div className="border-t border-nx-border pt-2.5 flex flex-col gap-1.5">
+            <label className="flex items-center gap-2 text-[12px] font-semibold cursor-pointer">
+              <input type="checkbox" checked={!!mask} onChange={e => set({ mask: e.target.checked ? { shape: 'rectangle', x: 10, y: 10, width: 80, height: 80 } : null })} className="accent-[#7C3AED] w-[14px] h-[14px]" />
+              Shape mask <span className="text-[10px] font-normal text-amber-300 bg-amber-400/10 border border-amber-400/30 rounded px-1.5 py-px">PREVIEW ONLY — not in export yet</span>
+            </label>
+            {mask && (
+              <>
+                <label className="flex items-center justify-between gap-2 text-[11.5px] text-nx-muted">Shape
+                  <select value={mask.shape} onChange={e => set({ mask: { ...mask, shape: e.target.value as 'rectangle' | 'ellipse' } })} className="nx-field px-2 py-1 text-[12px] w-[110px]">
+                    <option value="rectangle">Rectangle</option>
+                    <option value="ellipse">Ellipse</option>
+                  </select></label>
+                <FxSlider label="Left %" value={mask.x} min={0} max={95} step={1} onChange={n => set({ mask: { ...mask, x: n } })} />
+                <FxSlider label="Top %" value={mask.y} min={0} max={95} step={1} onChange={n => set({ mask: { ...mask, y: n } })} />
+                <FxSlider label="Width %" value={mask.width} min={5} max={100} step={1} onChange={n => set({ mask: { ...mask, width: n } })} />
+                <FxSlider label="Height %" value={mask.height} min={5} max={100} step={1} onChange={n => set({ mask: { ...mask, height: n } })} />
+              </>
+            )}
+          </div>
+        </>
+      )}
+      {timed && (
+        <div className="border-t border-nx-border pt-2.5 flex flex-col gap-1.5">
+          <div className="font-semibold text-[12px]">Speed & direction</div>
+          <FxSlider label="Speed ×" value={fx.speed} min={0.25} max={4} step={0.05} onChange={n => set({ speed: n })} />
+          <label className="flex items-center gap-2 text-[11.5px] text-nx-muted cursor-pointer">
+            <input type="checkbox" checked={fx.reverse} onChange={e => set({ reverse: e.target.checked })} className="accent-[#7C3AED] w-[14px] h-[14px]" />
+            Reverse {clip.type === 'audio' ? '(export: areverse)' : '(export: reverse filter)'}
+          </label>
+          <p className="text-[10.5px] text-nx-muted leading-relaxed">Speed plays live in the preview and renders in export (the clip's segment becomes duration ÷ speed long). Reverse renders in the export only — a browser media element cannot play backwards, so the preview keeps playing forward.</p>
+        </div>
+      )}
+      {clip.type === 'audio' && (
+        <div className="border-t border-nx-border pt-2.5 flex flex-col gap-1.5">
+          <div className="font-semibold text-[12px]">Mix (also in Audio Studio)</div>
+          <FxSlider label="Volume" value={clip.properties.volume} min={0} max={1.5} step={0.01} onChange={n => updateClipProps(clip.id, { volume: n })} />
+          <FxSlider label="Fade in (s)" value={clip.properties.fadeIn || 0} min={0} max={Math.max(0.1, clip.duration)} step={0.1} onChange={n => updateClipProps(clip.id, { fadeIn: n })} />
+          <FxSlider label="Fade out (s)" value={clip.properties.fadeOut || 0} min={0} max={Math.max(0.1, clip.duration)} step={0.1} onChange={n => updateClipProps(clip.id, { fadeOut: n })} />
+          <FxSlider label="Pan" value={clip.properties.pan || 0} min={-1} max={1} step={0.05} onChange={n => updateClipProps(clip.id, { pan: n })} />
+          <p className="text-[10.5px] text-nx-muted leading-relaxed">Pan: −1 = full left, +1 = full right. Applied exactly in export (stereotools) and in the Audio Studio audition player (StereoPannerNode).</p>
+        </div>
+      )}
+      {clip.type === 'character' && <p className="text-[10.5px] text-nx-muted leading-relaxed">Character timing (speed/reverse) is driven by the keyframe animation system, so timing effects are offered on media clips instead. Colour, blur, chroma and mask above apply to this character's sprite in the preview; character layers are not part of the export sequence yet (Phase 9).</p>}
+      {clip.type === 'text' && <p className="text-[10.5px] text-nx-muted leading-relaxed">Text clips are styled in the Properties tab (font, size, colour) and burned into the export with drawtext.</p>}
+      {clip.type === 'effect' && <p className="text-[10.5px] text-nx-muted leading-relaxed">Effect-track clips are timeline markers in the current engine — they do not composite yet, so clip effects do not apply to them.</p>}
+      <button onClick={() => { updateClipEffects(clip.id, { brightness: 0, contrast: 1, saturation: 1, blur: 0, chromaKey: null, speed: 1, reverse: false, mask: null }); if (clip.type === 'audio') updateClipProps(clip.id, { fadeIn: 0, fadeOut: 0, pan: 0 }); }}
+        className="mt-1 px-2.5 py-1.5 rounded-lg bg-nx-panel3 text-[12px] w-fit hover:bg-[#2C3570]">Reset all effects</button>
+    </div>
+  );
+}
+
+/* ---------------- Phase 8: Transitions panel ----------------
+ * A transition lives on the FOLLOWING clip (transitionIn) and joins it
+ * to the previous clip in the export's video sequence. The preview
+ * blends the same junction (TransitionLayer); the export renders it
+ * with FFmpeg xfade at the mathematically matching offset. */
+function TransitionsPanel() {
+  const { project, setClipTransition, select } = useStore();
+  const seq = videoSequence(project);
+  if (seq.length < 2) return <p className="text-[12.5px] text-nx-muted leading-relaxed">Transitions join two clips in the video sequence. Add at least two video/image clips to the Video or Character track and the junctions will appear here.</p>;
+  return (
+    <div className="flex flex-col gap-2.5" data-testid="transitions-panel">
+      <p className="text-[11.5px] text-nx-muted leading-relaxed">Each junction is the join between two neighbouring clips in the video sequence. The preview blends it live; the export renders the same join with FFmpeg xfade (the output gets shorter by the transition length, exactly like other editors).</p>
+      {seq.slice(1).map((clip, i) => {
+        const prev = seq[i];
+        const tr = normalizeTransition(clip.transitionIn);
+        return (
+          <div key={clip.id} className="rounded-lg border border-nx-border bg-nx-panel2 p-2.5 flex flex-col gap-1.5">
+            <button className="text-left text-[12px] font-medium truncate hover:text-white" onClick={() => select(clip.id)} title="Select the following clip">
+              <span className="text-nx-muted">{prev.name}</span> → <span>{clip.name}</span>
+            </button>
+            <label className="flex items-center justify-between gap-2 text-[11.5px] text-nx-muted">Transition
+              <select value={tr?.type || ''} onChange={e => {
+                const v = e.target.value as TransitionType | '';
+                setClipTransition(clip.id, v ? { type: v, duration: tr?.duration ?? 0.5 } : null);
+              }} className="nx-field px-2 py-1 text-[12px] w-[150px]">
+                <option value="">None (hard cut)</option>
+                {TRANSITION_TYPES.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+              </select></label>
+            {tr && <FxSlider label="Duration (s)" value={tr.duration} min={0.1} max={2} step={0.05} onChange={n => setClipTransition(clip.id, { ...tr, duration: n })} />}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /* ---------------- Docked side panel: Animation + Clip Properties --------
  * Boss (2026-12-03): the Animation panel sits DOCKED at the side of the
  * editor — presets, lip-sync, blink, character move/keyframe and background
@@ -1574,14 +1823,16 @@ function DockedSidePanel() {
   return (
     <aside className="w-[302px] shrink-0 nx-panel m-1.5 ml-0 flex flex-col min-h-0 overflow-hidden">
       <div className="flex shrink-0 border-b border-nx-border">
-        {([['animate', 'Animation'], ['properties', 'Properties']] as const).map(([k, label]) => (
+        {([['animate', 'Animation'], ['properties', 'Properties'], ['effects', 'Effects'], ['transitions', 'Transitions']] as const).map(([k, label]) => (
           <button key={k} onClick={() => setTab(k)}
-            className={`flex-1 py-2 text-[12.5px] font-semibold ${tab === k ? 'text-white' : 'text-nx-muted hover:text-white'}`}
+            className={`flex-1 py-2 text-[11.5px] font-semibold ${tab === k ? 'text-white' : 'text-nx-muted hover:text-white'}`}
             style={tab === k ? { background: 'linear-gradient(135deg,#5B21B6,#3B0F8F)' } : undefined}>{label}</button>
         ))}
       </div>
       <div className="flex-1 overflow-y-auto min-h-0">
         {tab === 'properties' && <div className="p-3"><PropertiesPanel /></div>}
+        {tab === 'effects' && <div className="p-3"><EffectsPanel /></div>}
+        {tab === 'transitions' && <div className="p-3"><TransitionsPanel /></div>}
         {tab === 'animate' && (
           <div className="p-3 flex flex-col gap-3">
             <label className="flex flex-col gap-1 text-[11.5px] text-nx-muted">Character clip
@@ -1726,13 +1977,13 @@ function AnimationView() {
  * left rail, Media Library, AI Auto Edit, Preview, Timeline, and the right
  * docked side panel (Animation + Clip Properties tabs) all live in the main
  * layout. ONLY NVIDIA AI and Export float (PanelHost). */
-const RAIL: { label: string; view: string; icon: React.ReactNode }[] = [
+const RAIL: { label: string; view: string; tab?: 'effects' | 'transitions'; icon: React.ReactNode }[] = [
   { label: 'Media', view: 'editor', icon: <Film size={17} /> },
   { label: 'Characters', view: 'characters', icon: <User size={17} /> },
   { label: 'Backgrounds', view: 'assets', icon: <BackgroundsIcon size={17} /> },
   { label: 'Audio', view: 'audio', icon: <Music size={17} /> },
-  { label: 'Effects', view: 'editor', icon: <EffectsIcon size={17} /> },
-  { label: 'Transitions', view: 'editor', icon: <TransitionsIcon size={17} /> },
+  { label: 'Effects', view: 'editor', tab: 'effects', icon: <EffectsIcon size={17} /> },
+  { label: 'Transitions', view: 'editor', tab: 'transitions', icon: <TransitionsIcon size={17} /> },
   { label: 'Stickers', view: 'templates', icon: <StickersIcon size={17} /> },
   { label: 'Templates', view: 'templates', icon: <LayoutTemplate size={17} /> },
 ];
@@ -1762,7 +2013,7 @@ function Splash() {
 }
 
 export default function App() {
-  const { view, setView, notice, setNotice, loadProject } = useStore();
+  const { view, setView, notice, setNotice, loadProject, setSidePanelTab } = useStore();
   const [recovery, setRecovery] = useState<{ project: Parameters<typeof loadProject>[0]; at: string } | null>(null);
   useEffect(() => {
     void bridge().projectRecovery().then(r => { if (r.ok && r.data) setRecovery(r.data); });
@@ -1784,7 +2035,7 @@ export default function App() {
       <div className="flex-1 flex min-h-0">
         <div className="w-[64px] shrink-0 flex flex-col items-center py-2 gap-1 m-1.5 mr-0 nx-panel">
           {RAIL.map(r => (
-            <button key={r.label} onClick={() => setView(r.view as never)} title={r.label}
+            <button key={r.label} onClick={() => { setView(r.view as never); if (r.tab) setSidePanelTab(r.tab); }} title={r.tab ? `${r.label} — opens the editor's ${r.label} tab` : r.label}
               className={`nx-stack-btn w-[54px] py-2 rounded-[10px] flex flex-col items-center gap-0.5 text-[9.5px] ${view === r.view && r.label === 'Media' ? 'text-white shadow-[0_4px_14px_rgba(37,99,235,.45)]' : 'text-nx-muted hover:text-white hover:bg-nx-panel3'}`}
               style={view === r.view && r.label === 'Media' ? { background: 'linear-gradient(180deg,#2563EB,#1D4ED8)' } : undefined}>
               {r.icon}{r.label}
@@ -1808,7 +2059,8 @@ export default function App() {
         {view === 'ai-director' && <AiDirectorView />}
         {view === 'characters' && <CharacterStudio />}
         {view === 'animation' && <AnimationView />}
-        {view === 'audio' && <PhasePlaceholder title="Audio Studio" flagKey="audioStudioAdvanced" />}
+        {view === 'audio' && <AudioStudio />}
+        {view === 'documentary' && <DocumentaryStudio />}
         {view === 'assets' && <AssetsView />}
         {view === 'templates' && <PhasePlaceholder title="Templates" flagKey="templatesMarketplace" />}
         {view === 'settings' && <SettingsView />}

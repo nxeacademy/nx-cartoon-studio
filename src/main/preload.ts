@@ -23,6 +23,10 @@ const api = {
   aiChatStop: (requestId: string) => ipcRenderer.invoke('ai:chat-stop', requestId),
   aiGetHistory: () => ipcRenderer.invoke('ai:get-history'),
   aiClearHistory: () => ipcRenderer.invoke('ai:clear-history'),
+  ttsGetSettings: () => ipcRenderer.invoke('tts:get-settings'),
+  ttsSaveSettings: (s: unknown, key?: string) => ipcRenderer.invoke('tts:save-settings', s, key),
+  ttsGenerate: (text: string) => ipcRenderer.invoke('tts:generate', text),
+  mediaSaveRecording: (name: string, mime: string, data: ArrayBuffer) => ipcRenderer.invoke('media:save-recording', name, mime, data),
   onAiChatEvent: (cb: (p: unknown) => void) => {
     const handler = (_e: unknown, p: unknown) => cb(p);
     ipcRenderer.on('ai:chat-event', handler as never);

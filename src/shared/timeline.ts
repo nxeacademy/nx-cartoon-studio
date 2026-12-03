@@ -36,6 +36,26 @@ export function projectDuration(p: Project): number {
   return p.clips.reduce((max, c) => Math.max(max, c.start + c.duration), 0);
 }
 
+/* ---------------- Phase 8: compound / group clips ----------------
+ * Clips sharing a groupId form one compound unit: they move together,
+ * delete together, and trimming a block EDGE (the earliest start or the
+ * latest end of the whole group) trims the block — members touching the
+ * edge are re-trimmed, members inside only shift on a start-edge trim.
+ * Ungrouping just clears the id, so it is lossless by construction. */
+
+export function groupMembers(clips: Clip[], groupId: string | null | undefined): Clip[] {
+  if (!groupId) return [];
+  return clips.filter(c => c.groupId === groupId);
+}
+
+export function groupBounds(clips: Clip[]): { start: number; end: number } {
+  if (!clips.length) return { start: 0, end: 0 };
+  return {
+    start: Math.min(...clips.map(c => c.start)),
+    end: Math.max(...clips.map(c => c.start + c.duration)),
+  };
+}
+
 export function clampTrim(clip: Clip, edge: 'start' | 'end', newTime: number, assetDuration: number): Clip {
   const c = { ...clip };
   const MIN = 0.1;

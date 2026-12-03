@@ -46,7 +46,10 @@ describe('buildExportArgs', () => {
     expect(fs.existsSync(materialised)).toBe(true); // …which really exists
     expect(fs.readFileSync(materialised).subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4E, 0x47]));
     expect(cleanup).toContain(materialised);
-    expect(args.join(' ')).toContain('concat=n=1');
+    // Phase 8: a single clip needs no concat — its chain reaches [vcat]
+    // directly and the graph still terminates at [vout].
+    expect(args.join(' ')).toContain('[v0]null[vcat]');
+    expect(args.join(' ')).toContain('[vcat]null[vout]');
   });
   it('MOV uses libx264 + aac with faststart', () => {
     const p = createEmptyProject();

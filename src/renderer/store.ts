@@ -1,7 +1,8 @@
 import { create } from 'zustand';
-import type { Asset, CharacterProfile, Clip, Project, TrackKind } from '@shared/types';
+import type { Asset, CharacterProfile, Clip, ClipEffects, ClipTransition, Project, TrackKind } from '@shared/types';
 import { createEmptyProject, defaultProperties, uid } from '@shared/types';
-import { History, clampTrim, moveClip, projectDuration, splitClip } from '@shared/timeline';
+import { History, clampTrim, groupBounds, groupMembers, moveClip, projectDuration, splitClip } from '@shared/timeline';
+import { clipEffectsOf } from '@shared/effects';
 import {
   applyCharacterPatch, buildCharacterClip, createCharacterProfile, duplicateCharacter as duplicateCharacterShared,
   normalizeCharacter, restoreCharacterVersion as restoreCharacterShared, saveCharacterVersion as saveCharacterVersionShared,
@@ -9,7 +10,7 @@ import {
 import { bridge } from './bridge';
 import { createSampleProject } from './sampleProject';
 
-export type ViewKey = 'home' | 'ai-director' | 'characters' | 'animation' | 'editor' | 'audio' | 'assets' | 'templates' | 'export' | 'nvidia' | 'settings';
+export type ViewKey = 'home' | 'ai-director' | 'characters' | 'animation' | 'editor' | 'audio' | 'documentary' | 'assets' | 'templates' | 'export' | 'nvidia' | 'settings';
 
 /** Floating panels — FINAL scope (Boss, 2026-12-03, correction #2): ONLY
  * NVIDIA AI and Export float over a blurred backdrop. Everything else —
@@ -47,8 +48,16 @@ interface State {
    * stamps in the preview + rig editor. UI state only — not saved. */
   onionSkin: boolean;
   setOnionSkin(b: boolean): void;
-  sidePanelTab: 'animate' | 'properties';
-  setSidePanelTab(t: 'animate' | 'properties'): void;
+  sidePanelTab: 'animate' | 'properties' | 'effects' | 'transitions';
+  setSidePanelTab(t: 'animate' | 'properties' | 'effects' | 'transitions'): void;
+  /* Phase 8: multi-selection (Ctrl+click) for compound grouping, and the
+   * Phase 8 clip actions. selectedIds always contains selectedClipId. */
+  selectedIds: string[];
+  toggleSelectClip(id: string): void;
+  updateClipEffects(id: string, patch: Partial<ClipEffects>): void;
+  setClipTransition(id: string, t: ClipTransition | null): void;
+  groupSelected(): void;
+  ungroupSelected(): void;
   setClipProps(id: string, patch: Partial<Clip['properties']>, commit?: boolean): void;
   addTransformKeyframes(clipId: string, props: Partial<Record<'x' | 'y' | 'scale' | 'rotation' | 'opacity', number>>, atTime: number): void;
   deleteKeyframe(clipId: string, keyframeId: string): void;
@@ -131,7 +140,7 @@ export const useStore = create<State>((set, get) => {
   return {
     view: 'home',
     project: createSampleProject(),
-    selectedClipId: null, selectedTrackId: 'track-video', clipboard: null, playhead: 14, playing: false, pxPerSec: 28,
+    selectedClipId: null, selectedIds: [], selectedTrackId: 'track-video', clipboard: null, playhead: 14, playing: false, pxPerSec: 28,
     dirty: false, notice: null, canUndo: false, canRedo: false,
     openPanel: null,
     setOpenPanel: p => set({ openPanel: p }),
@@ -227,9 +236,9 @@ export const useStore = create<State>((set, get) => {
       history.clear();
       // Upgrade legacy character profiles (pre-Phase-4 .nxcs files) on load.
       const project = { ...p, characters: (p.characters || []).map(normalizeCharacter) };
-      set({ project, selectedClipId: null, selectedTrackId: project.tracks[0]?.id ?? null, playhead: 0, dirty: false, canUndo: false, canRedo: false });
+      set({ project, selectedClipId: null, selectedIds: [], selectedTrackId: project.tracks[0]?.id ?? null, playhead: 0, dirty: false, canUndo: false, canRedo: false });
     },
-    newProject: () => { const p = createEmptyProject('Untitled Project'); history.clear(); set({ project: p, selectedClipId: null, selectedTrackId: p.tracks[0]?.id ?? null, playhead: 0, dirty: false, canUndo: false, canRedo: false }); },
+    newProject: () => { const p = createEmptyProject('Untitled Project'); history.clear(); set({ project: p, selectedClipId: null, selectedIds: [], selectedTrackId: p.tracks[0]?.id ?? null, playhead: 0, dirty: false, canUndo: false, canRedo: false }); },
     renameProject: name => commit({ ...get().project, name }),
     setProjectSettings: patch => commit({ ...get().project, ...patch }),
     addAssets: assets => commit({ ...get().project, assets: [...get().project.assets, ...assets] }),
@@ -317,6 +326,18 @@ export const useStore = create<State>((set, get) => {
       if (lockedGuard(id)) return;
       const p = get().project;
       const clip = p.clips.find(c => c.id === id); if (!clip) return;
+      // Phase 8: a grouped clip drags its whole compound unit with it.
+      const members = groupMembers(p.clips, clip.groupId);
+      if (members.length > 1) {
+        if (members.some(m => lockedGuard(m.id))) return;
+        const delta = Math.max(0, start) - clip.start;
+        const minStart = Math.min(...members.map(m => m.start));
+        const shift = Math.max(delta, -minStart); // never push the block before 0
+        const ids = new Set(members.map(m => m.id));
+        const next = { ...p, clips: p.clips.map(c => ids.has(c.id) ? moveClip(c, c.start + shift) : c) };
+        if (doCommit) commit(next); else set({ project: next, dirty: true });
+        return;
+      }
       const next = { ...p, clips: p.clips.map(c => c.id === id ? moveClip(c, start) : c) };
       if (doCommit) commit(next); else set({ project: next, dirty: true });
     },
@@ -324,8 +345,38 @@ export const useStore = create<State>((set, get) => {
       if (lockedGuard(id)) return;
       const p = get().project;
       const clip = p.clips.find(c => c.id === id); if (!clip) return;
-      const asset = p.assets.find(a => a.id === clip.assetId);
-      const trimmed = clampTrim(clip, edge, time, asset?.duration || 0);
+      const assetDur = (c: Clip) => p.assets.find(a => a.id === c.assetId)?.duration || 0;
+      // Phase 8: trimming a compound unit's block edge trims the block —
+      // members touching that edge are re-trimmed; on a start-edge trim
+      // the inner members shift with the block. Trimming an inner edge
+      // stays an individual trim (the group link is kept).
+      const members = groupMembers(p.clips, clip.groupId);
+      if (members.length > 1) {
+        const bounds = groupBounds(members);
+        const EPS = 0.01;
+        const touchesStart = Math.abs(clip.start - bounds.start) < EPS;
+        const touchesEnd = Math.abs(clip.start + clip.duration - bounds.end) < EPS;
+        if ((edge === 'start' && touchesStart) || (edge === 'end' && touchesEnd)) {
+          if (members.some(m => lockedGuard(m.id))) return;
+          const delta = edge === 'start' ? time - bounds.start : time - bounds.end;
+          const ids = new Set(members.map(m => m.id));
+          const nextClips = p.clips.map(c => {
+            if (!ids.has(c.id)) return c;
+            const cTouchesStart = Math.abs(c.start - bounds.start) < EPS;
+            const cTouchesEnd = Math.abs(c.start + c.duration - bounds.end) < EPS;
+            if (edge === 'start') {
+              if (cTouchesStart) return clampTrim(c, 'start', c.start + delta, assetDur(c));
+              return moveClip(c, c.start + delta);
+            }
+            if (cTouchesEnd) return clampTrim(c, 'end', c.start + c.duration + delta, assetDur(c));
+            return c;
+          });
+          const next = { ...p, clips: nextClips };
+          if (doCommit) commit(next); else set({ project: next, dirty: true });
+          return;
+        }
+      }
+      const trimmed = clampTrim(clip, edge, time, assetDur(clip));
       const next = { ...p, clips: p.clips.map(c => c.id === id ? trimmed : c) };
       if (doCommit) commit(next); else set({ project: next, dirty: true });
     },
@@ -357,16 +408,43 @@ export const useStore = create<State>((set, get) => {
     deleteSelected: () => {
       const { project: p, selectedClipId } = get(); if (!selectedClipId) return;
       if (lockedGuard(selectedClipId)) return;
+      const clip = p.clips.find(c => c.id === selectedClipId); if (!clip) return;
+      // Phase 8: deleting a grouped clip deletes the whole compound unit.
+      const members = groupMembers(p.clips, clip.groupId);
+      if (members.length > 1) {
+        if (members.some(m => lockedGuard(m.id))) return;
+        const ids = new Set(members.map(m => m.id));
+        commit({ ...p, clips: p.clips.filter(c => !ids.has(c.id)) });
+        set({ selectedClipId: null, selectedIds: [], notice: `Deleted compound group (${members.length} clips).` });
+        return;
+      }
       commit({ ...p, clips: p.clips.filter(c => c.id !== selectedClipId) });
-      set({ selectedClipId: null });
+      set({ selectedClipId: null, selectedIds: [] });
     },
     duplicateSelected: () => {
       const { project: p, selectedClipId } = get();
       if (lockedGuard(selectedClipId)) return;
       const clip = p.clips.find(c => c.id === selectedClipId); if (!clip) return;
+      // Phase 8: duplicating a grouped clip duplicates the whole unit,
+      // offset by the group's span, under a fresh group id.
+      const members = groupMembers(p.clips, clip.groupId);
+      if (members.length > 1) {
+        if (members.some(m => lockedGuard(m.id))) return;
+        const bounds = groupBounds(members);
+        const span = bounds.end - bounds.start;
+        const newGroup = uid();
+        const copies = members.map(m => ({
+          ...m, id: uid(), start: m.start + span, groupId: newGroup,
+          keyframes: m.keyframes.map(k => ({ ...k, id: uid(), time: k.time + span })),
+        }));
+        commit({ ...p, clips: [...p.clips, ...copies] });
+        const firstCopy = copies.find(c => c.id !== undefined && members[0] && c.start === members[0].start + span) || copies[0];
+        set({ selectedClipId: firstCopy.id, selectedIds: copies.map(c => c.id), notice: `Duplicated compound group (${copies.length} clips).` });
+        return;
+      }
       const copy: Clip = { ...clip, id: uid(), start: clip.start + clip.duration, keyframes: clip.keyframes.map(k => ({ ...k, id: uid() })) };
       commit({ ...p, clips: [...p.clips, copy] });
-      set({ selectedClipId: copy.id });
+      set({ selectedClipId: copy.id, selectedIds: [copy.id] });
     },
     copySelected: () => {
       const clip = get().project.clips.find(c => c.id === get().selectedClipId);
@@ -388,7 +466,56 @@ export const useStore = create<State>((set, get) => {
     },
     select: id => {
       const clip = id ? get().project.clips.find(c => c.id === id) : undefined;
-      set({ selectedClipId: id, ...(clip ? { selectedTrackId: clip.trackId } : {}) });
+      set({ selectedClipId: id, selectedIds: id ? [id] : [], ...(clip ? { selectedTrackId: clip.trackId } : {}) });
+    },
+    toggleSelectClip: id => {
+      const s = get();
+      const has = s.selectedIds.includes(id);
+      const next = has ? s.selectedIds.filter(x => x !== id) : [...s.selectedIds, id];
+      const clip = get().project.clips.find(c => c.id === id);
+      set({
+        selectedIds: next,
+        selectedClipId: has ? (next[next.length - 1] ?? null) : id,
+        ...(clip ? { selectedTrackId: clip.trackId } : {}),
+      });
+    },
+    updateClipEffects: (id, patch) => {
+      if (lockedGuard(id)) return;
+      const p = get().project;
+      const clip = p.clips.find(c => c.id === id); if (!clip) return;
+      const merged = { ...clipEffectsOf(clip), ...patch };
+      commit({ ...p, clips: p.clips.map(c => c.id === id ? { ...c, effects: merged } : c) });
+    },
+    setClipTransition: (id, t) => {
+      if (lockedGuard(id)) return;
+      const p = get().project;
+      commit({ ...p, clips: p.clips.map(c => c.id === id ? { ...c, transitionIn: t } : c) });
+    },
+    groupSelected: () => {
+      const s = get();
+      const p = s.project;
+      // Trust the multi-selection only while it still contains the primary
+      // selection; other actions (split, paste…) replace the selection
+      // without maintaining the multi-select list.
+      const ids = s.selectedClipId && s.selectedIds.includes(s.selectedClipId) ? s.selectedIds : (s.selectedClipId ? [s.selectedClipId] : s.selectedIds);
+      const clips = ids.map(id => p.clips.find(c => c.id === id)).filter(Boolean) as Clip[];
+      if (clips.length < 2) { set({ notice: 'Select at least two clips to make a compound group (Ctrl+click clips to multi-select).' }); return; }
+      if (clips.some(c => lockedGuard(c.id))) return;
+      const gid = uid();
+      const idSet = new Set(clips.map(c => c.id));
+      commit({ ...p, clips: p.clips.map(c => idSet.has(c.id) ? { ...c, groupId: gid } : c) });
+      set({ notice: `Compound group created from ${clips.length} clips — they now move, trim (block edges) and delete as one. Ungroup from the clip menu.` });
+    },
+    ungroupSelected: () => {
+      const s = get();
+      const p = s.project;
+      const clip = p.clips.find(c => c.id === s.selectedClipId);
+      if (!clip?.groupId) { set({ notice: 'The selected clip is not part of a compound group.' }); return; }
+      const members = groupMembers(p.clips, clip.groupId);
+      if (members.some(m => lockedGuard(m.id))) return;
+      const ids = new Set(members.map(m => m.id));
+      commit({ ...p, clips: p.clips.map(c => ids.has(c.id) ? { ...c, groupId: null } : c) });
+      set({ notice: `Ungrouped ${members.length} clips — every clip is back to an individual, editable clip (lossless).` });
     },
     selectTrack: id => set({ selectedTrackId: id }),
     addTrack: kind => {

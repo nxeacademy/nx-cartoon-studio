@@ -1,8 +1,10 @@
 import { useEffect, useRef } from 'react';
-import { Application, Assets, Graphics, Sprite, type Texture } from 'pixi.js';
+import { Application, Assets, BlurFilter, ColorMatrixFilter, Graphics, Sprite, type Texture } from 'pixi.js';
 import { useStore } from './store';
 import { clipsAtTime, sampleTransformProps } from '@shared/timeline';
 import { pathToFileUrl } from '@shared/fileUrl';
+import { clipEffectsOf } from '@shared/effects';
+import { chromaUrlState, requestChromaUrl } from './chromaPreview';
 import { bodyPoseTransform, sampleClipPose } from '../features/animation';
 import type { Asset, Clip } from '@shared/types';
 
@@ -60,24 +62,46 @@ export default function PixiCharacterStage({ onStateChange }: { onStateChange: (
 
         const sprites = new Map<string, Sprite>();
         const loading = new Set<string>();
+        // Phase 8: per-sprite effect filters + mask shapes, created lazily.
+        const filterSets = new Map<string, { b: ColorMatrixFilter; c: ColorMatrixFilter; s: ColorMatrixFilter; blur: BlurFilter }>();
+        const masks = new Map<string, Graphics>();
         const ring = new Graphics();
         a.stage.addChild(ring);
 
+        // Sprite key includes the chroma state: toggling keying (or
+        // changing its colour/tolerance) loads a fresh texture — the
+        // canvas-processed transparent PNG from chromaPreview — instead
+        // of retexturing a live sprite.
+        const spriteKey = (clip: Clip): string => {
+          const fx = clipEffectsOf(clip);
+          return fx.chromaKey?.enabled ? `${clip.id}|ck:${fx.chromaKey.color}:${Math.round(fx.chromaKey.tolerance)}` : clip.id;
+        };
+
         const ensureSprite = (clip: Clip, asset: Asset) => {
-          if (sprites.has(clip.id) || loading.has(clip.id)) return;
-          loading.add(clip.id);
-          const url = pathToFileUrl(asset.thumbnail || asset.sourcePath);
+          const key = spriteKey(clip);
+          if (sprites.has(key) || loading.has(key)) return;
+          loading.add(key);
+          const fx = clipEffectsOf(clip);
+          const plainUrl = pathToFileUrl(asset.thumbnail || asset.sourcePath);
+          let url = plainUrl;
+          if (fx.chromaKey?.enabled) {
+            const state = chromaUrlState(plainUrl, fx.chromaKey.color, fx.chromaKey.tolerance);
+            if (state === 'pending') { loading.delete(key); return; } // ticker retries when ready
+            if (state === 'ready') url = requestChromaUrl(plainUrl, fx.chromaKey.color, fx.chromaKey.tolerance)!;
+            // 'failed' → keep the plain texture; the DOM fallback and the
+            // export graph still key correctly.
+          }
           Assets.load<Texture>(url).then((tex) => {
-            loading.delete(clip.id);
+            loading.delete(key);
             if (cancelled || !app) return;
             if (!tex || tex.width === 0) { fail(); return; }
             const sp = new Sprite(tex);
             sp.anchor.set(0.5, 0.5);
             sp.visible = false;
-            sprites.set(clip.id, sp);
+            sprites.set(key, sp);
             a.stage.addChild(sp);
             a.stage.removeChild(ring); a.stage.addChild(ring); // ring stays on top
-          }).catch(() => { loading.delete(clip.id); fail(); });
+          }).catch(() => { loading.delete(key); fail(); });
         };
 
         a.ticker.add(() => {
@@ -87,14 +111,15 @@ export default function PixiCharacterStage({ onStateChange }: { onStateChange: (
           const active = clipsAtTime(s.project, s.playhead);
           const hasVideo = active.some((c) => c.type === 'video');
           const chars = hasVideo ? [] : active.filter((c) => c.type === 'character');
-          const liveIds = new Set(chars.map((c) => c.id));
-          for (const [id, sp] of sprites) if (!liveIds.has(id)) sp.visible = false;
+          const liveKeys = new Set(chars.map((c) => spriteKey(c)));
+          for (const [key, sp] of sprites) if (!liveKeys.has(key)) sp.visible = false;
           ring.clear();
           for (const clip of chars) {
             const asset = s.project.assets.find((x) => x.id === clip.assetId);
             if (!asset) continue;
             ensureSprite(clip, asset);
-            const sp = sprites.get(clip.id);
+            const key = spriteKey(clip);
+            const sp = sprites.get(key);
             if (!sp || !sp.texture || sp.texture.width === 0) continue;
             const vp = sampleTransformProps(clip, s.playhead);
             const bt = bodyPoseTransform(sampleClipPose(clip, s.playhead));
@@ -110,6 +135,43 @@ export default function PixiCharacterStage({ onStateChange }: { onStateChange: (
             sp.rotation = ((vp.rotation + bt.rotation) * Math.PI) / 180;
             sp.alpha = vp.opacity;
             sp.visible = true;
+            // Phase 8 clip effects on the Pixi layer: eq via three
+            // ColorMatrixFilters (brightness / contrast / saturate are
+            // independent matrices), blur via BlurFilter, shape mask via
+            // a Graphics mask redrawn to the sprite's box each frame.
+            const fx = clipEffectsOf(clip);
+            const needsFilters = fx.brightness !== 0 || fx.contrast !== 1 || fx.saturation !== 1 || fx.blur > 0;
+            if (needsFilters) {
+              let set = filterSets.get(key);
+              if (!set) {
+                set = { b: new ColorMatrixFilter(), c: new ColorMatrixFilter(), s: new ColorMatrixFilter(), blur: new BlurFilter({ strength: 0 }) };
+                filterSets.set(key, set);
+              }
+              set.b.brightness(1 + fx.brightness, false);
+              set.c.contrast(fx.contrast, false);
+              set.s.saturate(fx.saturation, false);
+              set.blur.strength = fx.blur / 2;
+              sp.filters = [set.b, set.c, set.s, set.blur];
+            } else if (sp.filters) {
+              sp.filters = null;
+            }
+            if (fx.mask) {
+              let g = masks.get(key);
+              if (!g) { g = new Graphics(); masks.set(key, g); a.stage.addChild(g); }
+              const mx = sp.x - dispW / 2 + (fx.mask.x / 100) * dispW;
+              const my = sp.y - dispH / 2 + (fx.mask.y / 100) * dispH;
+              const mw = (fx.mask.width / 100) * dispW;
+              const mh = (fx.mask.height / 100) * dispH;
+              g.clear();
+              if (fx.mask.shape === 'ellipse') g.ellipse(mx + mw / 2, my + mh / 2, mw / 2, mh / 2).fill({ color: 0xffffff });
+              else g.rect(mx, my, mw, mh).fill({ color: 0xffffff });
+              g.visible = true;
+              sp.mask = g;
+            } else if (sp.mask) {
+              const g = masks.get(key);
+              if (g) g.visible = false;
+              sp.mask = null;
+            }
             if (s.selectedClipId === clip.id) {
               ring.rect(sp.x - dispW / 2, sp.y - dispH / 2, dispW, dispH)
                 .stroke({ color: 0xc4b5fd, width: 2, alpha: 0.95 });

@@ -284,9 +284,85 @@ its 138 tests are folded into the root `npm test` (154 total, all passing).
   cards / silhouette stand-ins) — it blocks out a scene honestly and is
   meant to be replaced with real art.
 
-## Phase 8 — Advanced Studio ⬜ (feature flags: documentaryMode, audioStudioAdvanced, templatesMarketplace)
-Documentary mode, advanced effects/audio, template library. (The Babylon.js 3D
-viewport was removed from scope by Boss's 2D-only decision, 2026-12-03.)
+## Phase 8 — Advanced Studio ✅ (v0.8.0, 2026-12-03; flags documentaryMode + audioStudioAdvanced now ON; templatesMarketplace stays OFF — not in the Phase 8 brief)
+Documentary mode, advanced effects/audio. (The Babylon.js 3D viewport was
+removed from scope by Boss's 2D-only decision, 2026-12-03.)
+
+- [x] TRANSITIONS between adjacent video-sequence clips (video + character
+      tracks, the same sequence the export uses): fade (crossfade), dissolve,
+      slide-left, wipe — per-junction Transitions panel (docked tab), stored
+      on the incoming clip (`clip.transitionIn`), clamped to 90% of the
+      shorter neighbour. Preview: TransitionLayer blends the junction live
+      (opacity / slide / wipe clip-path). Export: FFmpeg xfade with
+      offset = accumulatedDuration − transitionDuration, pairwise
+      concat/xfade assembly. RENDER PROOF (scripts/verify-export-phase8.js):
+      2s+2s with a 1s fade → 3.00s output, midpoint frame rgb(125,0,125) —
+      a genuine blend; pre/post frames pure.
+- [x] CLIP EFFECTS per clip (`clip.effects`, src/shared/effects.ts), edited
+      in the docked Effects tab, every one removable (Reset all):
+      brightness/contrast/saturation (preview CSS filter + Pixi colour
+      matrix; export eq), blur (preview CSS/Pixi blur; export gblur), chroma
+      key (preview: canvas pipeline reusing the Character Studio chroma fn
+      for stills/characters, export-only note for video; export: chromakey
+      composited over black — the sequence model has no layer below, stated
+      in the UI), speed 0.25–4× (preview playbackRate; export setpts +
+      atempo chain), reverse (EXPORT ONLY, labelled — a browser media
+      element cannot play backwards; export reverse/areverse). Character
+      timing stays with the keyframe system (stated in the panel).
+      RENDER PROOFS: speed 2× → exactly 2.00s; reversed two-tone clip swaps
+      first/last frame colours; keyed green renders rgb(0,0,1); combined
+      eq+blur+two-clip mix renders a valid 3.00s MP4.
+- [x] MASKS (rectangle/ellipse, % geometry) on image/video/character clips —
+      PREVIEW ONLY, badged "PREVIEW ONLY — not in export yet" in the panel;
+      the export graph ignores masks (never claimed otherwise). Preview:
+      CSS clip-path (DOM layers) + Pixi Graphics mask (character stage).
+- [x] COMPOUND GROUPS: Ctrl/Cmd+click multi-select → Group/Ungroup in the
+      clip context menu; `clip.groupId` persists in the project file; the
+      group moves as one block, block-edge trims propagate to the members
+      touching that edge, delete/duplicate act on the whole group, ungroup
+      is lossless; every group op is a single undo step and respects track
+      locks. Store-level tests cover move/trim/delete/ungroup/undo.
+- [x] AUDIO STUDIO (real view): microphone recording (getUserMedia +
+      MediaRecorder → saved via bridge → probed media asset; permission /
+      no-device errors are clear messages — live mic not drivable in the
+      Linux QA env, asset-creation path is the same bridge import used by
+      the QA-verified WAV import); Import audio button; MIXER with master
+      volume (project setting, preview + export final gain), per-clip
+      volume / fade in / fade out / pan with an Audition player (WebAudio
+      gain ramps + StereoPannerNode; export: volume + afade + stereotools
+      balance_out + adelay + amix — the export now mixes ALL audio clips,
+      previously only the first); WAVEFORMS decoded from the real audio
+      (decodeAudioData → peaks, cached; decode failure says so, never a
+      fake waveform).
+- [x] TTS ADAPTER (consent-based, NO fake voices): OpenAI-compatible
+      /audio/speech provider config (base URL, model, voice, format; API
+      key in safeStorage on desktop). Until configured, generation is
+      blocked with the exact missing-fields list. The same shared core
+      (src/shared/tts.ts) runs in Electron main and the web shim; unit
+      tests drive it against a mocked endpoint returning real WAV bytes
+      and assert the request shape + provider-error surfacing.
+- [x] DOCUMENTARY workspace: narration script editor → Split into scenes
+      (blank-line paragraphs; durations are labelled speech ESTIMATES
+      until narration is placed) → per scene: narration picker (recorded /
+      imported / TTS-generated assets; placing one swaps the estimate for
+      the asset's real duration), per-scene "Generate with TTS", B-roll
+      picker (image/video assets), lower-third caption → Build timeline
+      appends B-roll (video track) + narration (audio track) + lower-third
+      (text track) clips after existing content and reports — by name —
+      the scenes still missing narration or B-roll. Session persists in
+      project.documentary; scenes without narration are never faked.
+- [x] Export graph rewrite for the above (src/main/exportGraph.ts) with all
+      four pre-Phase-8 verifiers still green; effects/transition values are
+      normalised/clamped in src/shared/effects.ts so hand-edited project
+      files cannot inject filter syntax.
+- [x] QA: tests/phase8.test.ts (31 tests; suite 355 total), driven harness
+      qa8.js 22/22 (split → transition set → mid-blend layer; effects
+      slider → preview filter; WAV import → real waveform; documentary
+      split → B-roll → build report), screenshots qa8-*.png reviewed.
+      Findings fixed during the phase: stereotools option is balance_out
+      (not balance); Audio Studio gained its own Import audio button.
+- [ ] Template library / marketplace (templatesMarketplace) — NOT in the
+      Phase 8 brief; stays flagged off for a later phase.
 
 ## Phase 9 — Optimization ⬜
 Proxy preview resolutions, cache management, performance dashboard expansion, crash testing.

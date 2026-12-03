@@ -3,6 +3,30 @@ import * as path from 'node:path';
 import type { Project, ExportOptions } from '../shared/types';
 
 /**
+ * Escape a filesystem path for use as an FFmpeg filter option value.
+ *
+ * FFmpeg parses filter arguments in two layers: the filter-graph parser
+ * (single quotes group text; '\' escapes '\'' and '\\') and the filter's own
+ * option parser, where ':' separates options. A Windows temp path such as
+ * C:\Users\pc\AppData\Local\Temp\nx-export-…\text-0.txt therefore breaks
+ * drawtext twice over — backslashes, and a drive colon the option parser
+ * reads as a separator ("Failed to set value … for option 'filter_complex'",
+ * the Windows-only export failure reported from the v0.3.0 EXE; POSIX temp
+ * paths have no drive colon, so Linux CI never hit it). Normalising '\' to
+ * '/' and escaping ':' as '\:' (and '\'' as '\'') makes the value parse
+ * correctly on both layers.
+ */
+export function escapeFilterPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/'/g, "\\'").replace(/:/g, '\\:');
+}
+
+/** Coerce to a finite number for safe interpolation into the filter graph. */
+function num(v: unknown, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
  * Builds the FFmpeg argument list for a project export.
  * Pure apart from writing drawtext temp files into tmpDir — unit-testable and
  * used verbatim by the main process export handler and the sample-export verifier.
@@ -43,9 +67,15 @@ export function buildExportArgs(
     const txtFile = path.join(tmpDir, `text-${i}.txt`);
     fs.writeFileSync(txtFile, tc.properties.text || '', 'utf8');
     cleanup.push(txtFile);
-    const size = Math.max(16, Math.round(tc.properties.fontSize * (H / 1080)));
-    const color = (tc.properties.color || '#ffffff').replace('#', '0x');
-    filters.push(`${vLabel}drawtext=textfile='${txtFile.replace(/\\/g, '/')}':fontcolor=${color}:fontsize=${size}:x=(w-text_w)/2:y=h-120:enable='between(t,${tc.start},${tc.start + tc.duration})'[vt${i}]`);
+    const size = Math.max(16, Math.round(num(tc.properties.fontSize, 56) * (H / 1080)));
+    // Strict hex only — a malformed color must never inject filter syntax.
+    const rawColor = tc.properties.color || '#ffffff';
+    const color = /^#[0-9a-fA-F]{6}$/.test(rawColor) ? rawColor.replace('#', '0x') : '0xffffff';
+    // textfile is the ONLY file-path filter argument in this graph (inputs and
+    // the output are argv entries via spawn, never filter text). It MUST go
+    // through escapeFilterPath — an unescaped Windows drive colon here was the
+    // v0.3.0 Windows export failure.
+    filters.push(`${vLabel}drawtext=textfile='${escapeFilterPath(txtFile)}':fontcolor=${color}:fontsize=${size}:x=(w-text_w)/2:y=h-120:enable='between(t,${num(tc.start, 0)},${num(tc.start, 0) + num(tc.duration, 0)})'[vt${i}]`);
     vLabel = `[vt${i}]`;
   });
   filters.push(`${vLabel.startsWith('[') ? vLabel : `[${vLabel}]`}null[vout]`);
@@ -59,7 +89,7 @@ export function buildExportArgs(
     if (asset && fileExists(asset.sourcePath)) {
       const idx = videoClips.length === 0 ? 1 : videoClips.length;
       args.push('-i', asset.sourcePath);
-      filters.push(`[${idx}:a]atrim=start=${firstAudio.in}:end=${firstAudio.in + firstAudio.duration},asetpts=PTS-STARTPTS,volume=${firstAudio.properties.volume}[aout]`);
+      filters.push(`[${idx}:a]atrim=start=${num(firstAudio.in, 0)}:end=${num(firstAudio.in, 0) + num(firstAudio.duration, 0)},asetpts=PTS-STARTPTS,volume=${num(firstAudio.properties.volume, 1)}[aout]`);
       aLabel = '[aout]';
     }
   }

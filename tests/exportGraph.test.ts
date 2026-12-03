@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { createEmptyProject, defaultProperties, type Clip } from '../src/shared/types';
-import { buildExportArgs } from '../src/main/exportGraph';
+import { buildExportArgs, escapeFilterPath } from '../src/main/exportGraph';
 
 function clip(partial: Partial<Clip>): Clip {
   return { id: 'x', trackId: 'track-video', assetId: null, name: 'c', type: 'video', start: 0, duration: 3, in: 0, out: 3, properties: defaultProperties(), keyframes: [], ...partial };
@@ -63,6 +63,47 @@ describe('buildExportArgs', () => {
     const p = createEmptyProject();
     const { args } = buildExportArgs(p, { format: 'MP4', width: 640, height: 360, fps: 30, quality: 'High', outputPath: '/tmp/o.mp4', audioBitrate: '256k' }, tmp, () => true);
     expect(args.join(' ')).toContain('-b:a 256k');
+  });
+  // Regression: v0.3.0 Windows export failure (Boss, real EXE) — drawtext
+  // textfile carried an unescaped Windows temp path; FFmpeg's option parser
+  // read the drive colon as an option separator and aborted the whole graph.
+  describe('Windows path escaping (v0.3.0 export bug regression)', () => {
+    it('escapeFilterPath escapes a literal Windows backslash path', () => {
+      expect(escapeFilterPath('C:\\Users\\pc\\AppData\\Local\\Temp\\nx-export-xyz\\text-0.txt'))
+        .toBe('C\\:/Users/pc/AppData/Local/Temp/nx-export-xyz/text-0.txt');
+    });
+    it('escapeFilterPath leaves a plain POSIX path untouched except its colons', () => {
+      expect(escapeFilterPath('/tmp/nx-export-xyz/text-0.txt')).toBe('/tmp/nx-export-xyz/text-0.txt');
+      expect(escapeFilterPath("/tmp/o'brien/text.txt")).toBe("/tmp/o\\'brien/text.txt");
+    });
+    it('graph built with a Windows-shaped (drive-colon) temp path escapes textfile', () => {
+      // Mirror the Windows path shape on POSIX: a real directory named "C:".
+      const winTmp = path.join(tmp, 'C:', 'Users', 'pc', 'AppData', 'Local', 'Temp', 'nx-export-xyz');
+      fs.mkdirSync(winTmp, { recursive: true });
+      const p = createEmptyProject();
+      p.assets = [
+        { id: 'v1', name: 'a.mp4', kind: 'video', sourcePath: '/tmp/a.mp4', storedPath: '', duration: 3, width: 640, height: 360, sizeBytes: 1, thumbnail: null, mime: 'mp4' },
+        { id: 'v2', name: 'b.mp4', kind: 'video', sourcePath: '/tmp/b.mp4', storedPath: '', duration: 3, width: 640, height: 360, sizeBytes: 1, thumbnail: null, mime: 'mp4' },
+      ];
+      p.clips = [
+        clip({ id: '1', assetId: 'v1', start: 0 }),
+        clip({ id: '2', assetId: 'v2', start: 3 }),
+        clip({ id: '4', trackId: 'track-text', type: 'text', duration: 6, out: 6, properties: defaultProperties({ text: 'Hello' }) }),
+      ];
+      const { args } = buildExportArgs(p, { format: 'MP4', width: 1280, height: 720, fps: 30, quality: 'High', outputPath: '/tmp/out.mp4' }, winTmp, () => true);
+      const graph = args[args.indexOf('-filter_complex') + 1];
+      const m = graph.match(/textfile='([^']*)'/);
+      expect(m, 'drawtext textfile present').toBeTruthy();
+      // The drive colon inside the quoted value must be escaped…
+      expect(m![1]).toContain('C\\:/');
+      // …and there must be NO unescaped drive colon left in the value.
+      expect(m![1]).not.toContain('C:/');
+      expect(m![1].replace(/\\:/g, '')).not.toContain(':');
+      // Label chain stays well-formed on a multi-clip + text graph:
+      // concat → drawtext → null → [vout].
+      expect(graph).toContain('[vcat]drawtext=');
+      expect(graph).toContain('[vt0]null[vout]');
+    });
   });
   it('falls back to a color background + silent audio when the timeline has no media', () => {
     const p = createEmptyProject();

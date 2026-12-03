@@ -58,6 +58,23 @@ Known pipeline limits (Phase 3 scope): audio uses the first audio clip only; cha
 track compositing, transitions and keyframe animation in export arrive in later phases.
 Preview is DOM-based (`<video>`/`<img>`/overlay text) synced to the playhead.
 
+## Character Studio (Phase 4)
+`src/shared/characters.ts` holds the pure profile logic (create / patch /
+version snapshot+restore / duplicate / primary-image resolution /
+timeline-clip building) and `src/shared/chromaKey.ts` the colour-key core;
+the docked view is `src/renderer/CharacterStudio.tsx`. A character is one
+`CharacterProfile` in `project.characters` — persisted inside the `.nxcs`
+project.json — and timeline clips link to it with `Clip.characterId`, which
+is how one identity stays consistent across scenes. Cutout PNGs produced by
+the chroma-key tool are stored as data-URL image assets: the save path skips
+file copying for `data:` sources and the data URL itself round-trips inside
+project.json. Legacy profiles (pre-Phase-4 shape) are upgraded on project
+load by `normalizeCharacter()`.
+
+## 2D only
+The studio is 2D-only by Boss's decision (2026-12-03): no Babylon.js, no
+3D viewport, and GLB/glTF are not accepted media types.
+
 ## Icon set
 All UI icons are custom-generated images (52 generations, 51 final PNGs in
 `src/assets/icons/`): neon purple→blue glow on a solid very-dark navy tile matching the

@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play, Pause, SkipBack, SkipForward, Scissors, Copy, ClipboardPaste, Trash2, Undo2, Redo2,
-  Lock, LockOpen, Eye, EyeOff, Plus, Search, Upload, Home, Bot, User, Clapperboard, ImageIcon,
+  Lock, LockOpen, Eye, EyeOff, Plus, Search, Upload, Home, Bot, User, Clapperboard,
   Music, FolderOpen, LayoutTemplate, Rocket, Settings, Cpu, Film, Type, Sparkles, Volume2, Maximize,
   FileVideo, FileAudio, FileImage, Box, Save, FolderPlus, X, Check, AlertTriangle, KeyRound, Gauge,
   LogoPlay, NavAnimationIcon, BackgroundsIcon, EffectsIcon, TransitionsIcon, StickersIcon,
   CameraIcon, SnapIcon, ZoomIcon, StatusCheckIcon, InfoIcon,
 } from './icons';
 import { useStore, type PanelId } from './store';
+import CharacterStudio from './CharacterStudio';
 import FloatingPanel, { type PanelVariant } from './FloatingPanel';
 import { bridge } from './bridge';
 import { AnimationPresetLibrary, LipSyncPanel, BlinkPanel, presetToClipKeyframes, tracksToClipKeyframes } from '../features/animation';
@@ -23,7 +24,6 @@ const NAV: { view?: string; panel?: PanelId; label: string; icon: React.ReactNod
   { view: 'ai-director', label: 'AI Director', icon: <Bot size={15} /> },
   { view: 'characters', label: 'Character Studio', icon: <User size={15} /> },
   { view: 'animation', label: 'Animation', icon: <NavAnimationIcon size={15} /> },
-  { view: 'scenes', label: 'Scene Builder', icon: <ImageIcon size={15} /> },
   { view: 'editor', label: 'Video Editor', icon: <Film size={15} /> },
   { view: 'audio', label: 'Audio', icon: <Music size={15} /> },
   { view: 'assets', label: 'Asset Library', icon: <FolderOpen size={15} /> },
@@ -137,7 +137,7 @@ function MediaLibrary() {
             <button key={t} onClick={() => setTab(t)} className={`px-2.5 py-1 rounded-md text-[11.5px] capitalize ${tab === t ? 'text-white font-semibold' : 'bg-nx-panel3 text-nx-muted'}`} style={tab === t ? { background: 'linear-gradient(135deg,#7C3AED,#5B21B6)' } : undefined}>{t}</button>
           ))}
         </div>
-        {filtered.length === 0 && <p className="text-[12px] text-nx-muted leading-relaxed">No media yet. Click Import or drag files here. Supported: MP4, MOV, WebM, MP3, WAV, OGG, PNG, JPG, GIF, SVG, GLB, glTF.</p>}
+        {filtered.length === 0 && <p className="text-[12px] text-nx-muted leading-relaxed">No media yet. Click Import or drag files here. Supported: MP4, MOV, WebM, MP3, WAV, OGG, PNG, JPG, GIF, SVG.</p>}
         <div className="grid grid-cols-2 gap-2">
           {filtered.map(a => (
             <button key={a.id} onDoubleClick={() => addClipFromAsset(a)} onClick={() => addClipFromAsset(a)} title={`${a.name} — click to add to timeline (${a.duration ? a.duration.toFixed(1) + 's' : 'no duration'})`}
@@ -1327,9 +1327,8 @@ export default function App() {
         )}
         {view === 'home' && <HomeView />}
         {view === 'ai-director' && <AiDirectorView />}
-        {view === 'characters' && <PhasePlaceholder title="Character Studio" flagKey="characterStudio" />}
+        {view === 'characters' && <CharacterStudio />}
         {view === 'animation' && <AnimationView />}
-        {view === 'scenes' && <PhasePlaceholder title="Scene Builder (3D)" flagKey="sceneBuilder3d" />}
         {view === 'audio' && <PhasePlaceholder title="Audio Studio" flagKey="audioStudioAdvanced" />}
         {view === 'assets' && <AssetsView />}
         {view === 'templates' && <PhasePlaceholder title="Templates" flagKey="templatesMarketplace" />}

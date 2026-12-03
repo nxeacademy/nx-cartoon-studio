@@ -87,7 +87,7 @@ function probeSummary(raw: Record<string, any>) {
 
 const KIND_BY_EXT: Record<string, Asset['kind']> = {
   mp4: 'video', mov: 'video', webm: 'video', mp3: 'audio', wav: 'audio', ogg: 'audio',
-  png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', svg: 'image', glb: 'model', gltf: 'model',
+  png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', svg: 'image',
 };
 export const ALLOWED_EXTS = Object.keys(KIND_BY_EXT);
 

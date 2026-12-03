@@ -25,8 +25,54 @@
 - [x] NVIDIA panel: safeStorage key, real /models connection test, honest status
 - [x] AI Auto Edit: blocked honestly without a key; real scene-plan generation with a key
 
-## Phase 4 — Character Engine ⬜ (feature flag: characterStudio)
-Character editor, turnaround views, expressions, identity profiles, layer separation.
+## Phase 4 — Character Studio ✅ (this build, feature flag: characterStudio — enabled)
+- [x] Character profiles CRUD (create / duplicate / delete / rename) with description,
+      clothing, editable colour palette, body proportions (height/build/head-size),
+      face details (eyes/mouth/hair) and voice-profile assignment (assignment only —
+      speech synthesis arrives with the TTS provider phase; nothing is faked)
+- [x] Reference images via the existing media import: primary reference + turnaround
+      slots (Front / Side / Back / 3-4 view), each importable or chosen from project
+      image assets, shown side by side as a turnaround sheet
+- [x] Image-to-character: import a reference, remove its background with the built-in
+      chroma-key tool (click-to-pick key colour, tolerance, soft edge — honestly
+      labelled chroma-key, not AI segmentation) and save the transparent result as
+      the character's cutout asset (the layer-separation deliverable for this phase)
+- [x] Expressions & poses: each character stores a default expression preset and a
+      default pose/motion preset from the animation module's 43 presets, with a live
+      rig (stick-figure) preview sampled from the real keyframe data
+- [x] Character library grid with search; version history — "Save version" snapshots
+      appearance fields + image refs, restore (with confirmation) writes a snapshot
+      back and appends its own history entry (append-only)
+- [x] "Add to Timeline": creates a Character-track clip at the playhead with
+      Clip.characterId + the character's primary image (cutout first, then front
+      view), so the docked Animation panel animates that exact profile
+- [x] Identity/consistency model: a character is ONE profile in project.characters
+      (persisted in the .nxcs file); every clip referencing its id shares the same
+      palette/views/expressions/versions across all scenes. Legacy pre-Phase-4
+      profiles are upgraded on load by normalizeCharacter()
+- [x] Sample project: Rafi (boy) and Mitu (girl) are full profiles (palettes,
+      clothing, face, proportions, happy/talking expressions, front views);
+      side/back/3-4 slots are empty and importable — not fake-filled
+- [x] Tests: 15 new Vitest tests (CRUD, palette/proportion persistence through a
+      project JSON round-trip, version save/restore, primary-image priority,
+      characterId clip building, chroma-key core, store integration) — suite 182/182
+
+## Scope decision — 2D ONLY (Boss, 2026-12-03) ✅ applied
+Boss removed 3D from the studio entirely: "3D টা বাদ দিয়ে দাও — only 2D থাকবে,
+2D-তে focus দাও, 2D best করে বানাও।" Applied in this pass:
+- Removed the "Scene Builder" nav entry and its placeholder view, the
+  sceneBuilder3d feature flag, and GLB/glTF from media import validation
+  (main-process extension map + browser bridge accept list + supported-formats
+  text). No Babylon.js dependency was ever installed (checked package.json),
+  so there was nothing to uninstall.
+- 3D is OUT of the v1.0.0 completion criteria — no 3D workspace, no GLB/glTF
+  viewport anywhere in the remaining phases.
+- Reallocated focus — 2D best-in-class (upcoming 2D deepening work):
+  rig/skeleton editing on real character art, refined animation presets,
+  frame-by-frame tools, stronger lip-sync, a PixiJS 2D preview stage, and
+  baking 2D animation (transforms/keyframes) into FFmpeg export renders
+  (today the export graph renders the video track; character compositing in
+  export is tracked there, not hidden).
 
 ## Phase 5 — Animation Engine ✅ (delivered as src/features/animation, integrated)
 Keyframe engine, 43 motion presets (body/locomotion/gestures/head/expressions/facial),
@@ -41,8 +87,9 @@ Todo: per-task model configs, usage/token history, streaming, model discovery UI
 ## Phase 7 — Auto Edit (full) ⬜
 Scene-duration planning, asset auto-assignment, camera moves, music/SFX placement.
 
-## Phase 8 — Advanced Studio ⬜ (feature flags: sceneBuilder3d, documentaryMode, audioStudioAdvanced, templatesMarketplace)
-Babylon.js 3D viewport, documentary mode, advanced effects/audio, template library.
+## Phase 8 — Advanced Studio ⬜ (feature flags: documentaryMode, audioStudioAdvanced, templatesMarketplace)
+Documentary mode, advanced effects/audio, template library. (The Babylon.js 3D
+viewport was removed from scope by Boss's 2D-only decision, 2026-12-03.)
 
 ## Phase 9 — Optimization ⬜
 Proxy preview resolutions, cache management, performance dashboard expansion, crash testing.
@@ -96,12 +143,14 @@ Boss corrected the float scope twice; this is the FINAL, authoritative version:
   confirmation first.
 
 ## Master Prompt feature status (honest, 2026-12-03)
-Done: app shell + all 12 module nav items, project engine (.nxcs, autosave,
+Done: app shell + module nav items, project engine (.nxcs, autosave,
 recovery, recent index), media import/probe/thumbnails, multitrack timeline
 editing, preview compositing, properties, FFmpeg export + ffprobe validation,
 NVIDIA key storage + real connection test + scene-plan generation, animation
-engine (43 presets, blink, lip-sync), custom icon set, sample project.
+engine (43 presets, blink, lip-sync), Character Studio (Ph.4 — profiles,
+turnaround, chroma-key cutout, versioning, characterId timeline clips),
+custom icon set, sample project, v0.3.0 Windows EXE release.
 In progress: NVIDIA full AI (per-task models, usage history, streaming),
-Auto Edit full pipeline. Not started: Character Studio (Ph.4), 3D Scene
-Builder, Documentary mode, advanced audio/effects, templates, optimization
-dashboard expansion (Ph.9), Windows release build + manual (Ph.10).
+Auto Edit full pipeline. Not started: Documentary mode, advanced audio/effects,
+templates, optimization dashboard expansion (Ph.9), final release pass (Ph.10).
+Removed from scope: all 3D (Boss, 2026-12-03 — studio is 2D-only).

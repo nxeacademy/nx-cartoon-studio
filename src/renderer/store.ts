@@ -1,11 +1,15 @@
 import { create } from 'zustand';
-import type { Asset, Clip, Project } from '@shared/types';
+import type { Asset, CharacterProfile, Clip, Project } from '@shared/types';
 import { createEmptyProject, defaultProperties, uid } from '@shared/types';
 import { History, clampTrim, moveClip, splitClip } from '@shared/timeline';
+import {
+  applyCharacterPatch, buildCharacterClip, createCharacterProfile, duplicateCharacter as duplicateCharacterShared,
+  normalizeCharacter, restoreCharacterVersion as restoreCharacterShared, saveCharacterVersion as saveCharacterVersionShared,
+} from '@shared/characters';
 import { bridge } from './bridge';
 import { createSampleProject } from './sampleProject';
 
-export type ViewKey = 'home' | 'ai-director' | 'characters' | 'animation' | 'scenes' | 'editor' | 'audio' | 'assets' | 'templates' | 'export' | 'nvidia' | 'settings';
+export type ViewKey = 'home' | 'ai-director' | 'characters' | 'animation' | 'editor' | 'audio' | 'assets' | 'templates' | 'export' | 'nvidia' | 'settings';
 
 /** Floating panels — FINAL scope (Boss, 2026-12-03, correction #2): ONLY
  * NVIDIA AI and Export float over a blurred backdrop. Everything else —
@@ -56,6 +60,14 @@ interface State {
   renameProject(name: string): void;
   setProjectSettings(patch: Partial<Project>): void;
   addAssets(assets: Asset[]): void;
+  /* Character Studio (Phase 4) */
+  addCharacter(partial?: Partial<CharacterProfile>): string;
+  updateCharacter(id: string, patch: Partial<CharacterProfile>): void;
+  saveCharacterVersion(id: string, note?: string): void;
+  restoreCharacterVersion(id: string, versionId: string): void;
+  duplicateCharacter(id: string): void;
+  deleteCharacter(id: string): void;
+  addCharacterToTimeline(id: string): void;
   addClipFromAsset(asset: Asset): void;
   addTextClip(): void;
   updateClip(id: string, patch: Partial<Clip>, commit?: boolean): void;
@@ -173,11 +185,56 @@ export const useStore = create<State>((set, get) => {
     },
     setView: v => set({ view: v }),
     setNotice: n => set({ notice: n }),
-    loadProject: p => { history.clear(); set({ project: p, selectedClipId: null, playhead: 0, dirty: false, canUndo: false, canRedo: false }); },
+    loadProject: p => {
+      history.clear();
+      // Upgrade legacy character profiles (pre-Phase-4 .nxcs files) on load.
+      const project = { ...p, characters: (p.characters || []).map(normalizeCharacter) };
+      set({ project, selectedClipId: null, playhead: 0, dirty: false, canUndo: false, canRedo: false });
+    },
     newProject: () => { history.clear(); set({ project: createEmptyProject('Untitled Project'), selectedClipId: null, playhead: 0, dirty: false, canUndo: false, canRedo: false }); },
     renameProject: name => commit({ ...get().project, name }),
     setProjectSettings: patch => commit({ ...get().project, ...patch }),
     addAssets: assets => commit({ ...get().project, assets: [...get().project.assets, ...assets] }),
+    addCharacter: partial => {
+      const c = createCharacterProfile(partial);
+      commit({ ...get().project, characters: [...get().project.characters, c] });
+      return c.id;
+    },
+    updateCharacter: (id, patch) => {
+      const p = get().project;
+      commit({ ...p, characters: p.characters.map(c => c.id === id ? applyCharacterPatch(c, patch) : c) });
+    },
+    saveCharacterVersion: (id, note) => {
+      const p = get().project;
+      commit({ ...p, characters: p.characters.map(c => c.id === id ? saveCharacterVersionShared(c, note) : c) });
+      set({ notice: 'Character version saved.' });
+    },
+    restoreCharacterVersion: (id, versionId) => {
+      const p = get().project;
+      const target = p.characters.find(c => c.id === id);
+      const restored = target ? restoreCharacterShared(target, versionId) : null;
+      if (!restored) { set({ notice: 'That version no longer exists.' }); return; }
+      commit({ ...p, characters: p.characters.map(c => c.id === id ? restored : c) });
+      set({ notice: `Restored "${restored.name}" to the selected version.` });
+    },
+    duplicateCharacter: id => {
+      const p = get().project;
+      const src = p.characters.find(c => c.id === id); if (!src) return;
+      commit({ ...p, characters: [...p.characters, duplicateCharacterShared(src)] });
+    },
+    deleteCharacter: id => {
+      const p = get().project;
+      commit({ ...p, characters: p.characters.filter(c => c.id !== id) });
+    },
+    addCharacterToTimeline: id => {
+      const p = get().project;
+      const c = p.characters.find(x => x.id === id); if (!c) return;
+      const track = p.tracks.find(t => t.kind === 'character') || p.tracks[0];
+      const clip = buildCharacterClip(normalizeCharacter(c), track.id, get().playhead, 4);
+      if (!clip) { set({ notice: `"${c.name}" has no image yet — add a reference/front view in Character Studio first.` }); return; }
+      commit({ ...p, clips: [...p.clips, clip] });
+      set({ selectedClipId: clip.id, view: 'editor', sidePanelTab: 'animate', notice: `"${c.name}" added to the Character track at ${get().playhead.toFixed(1)}s — animate it from the Animation side panel.` });
+    },
     addClipFromAsset: asset => {
       const p = get().project;
       const trackKind = asset.kind === 'video' ? 'video' : asset.kind === 'audio' ? 'audio' : asset.kind === 'image' ? 'video' : 'video';

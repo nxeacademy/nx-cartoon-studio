@@ -67,7 +67,7 @@ function webBridge(): NxBridge {
     async mediaPick() {
       return new Promise(resolve => {
         const input = document.createElement('input'); input.type = 'file'; input.multiple = true;
-        input.accept = '.mp4,.mov,.webm,.mp3,.wav,.ogg,.png,.jpg,.jpeg,.gif,.svg,.glb,.gltf';
+        input.accept = '.mp4,.mov,.webm,.mp3,.wav,.ogg,.png,.jpg,.jpeg,.gif,.svg';
         input.onchange = async () => resolve({ ok: true, assets: await this.mediaImportFiles(input.files || []) });
         input.click();
       });
@@ -77,7 +77,7 @@ function webBridge(): NxBridge {
       for (const f of Array.from(files)) {
         const ext = f.name.split('.').pop()?.toLowerCase() || '';
         const kind = ['mp4', 'mov', 'webm'].includes(ext) ? 'video' : ['mp3', 'wav', 'ogg'].includes(ext) ? 'audio'
-          : ['png', 'jpg', 'jpeg', 'gif', 'svg'].includes(ext) ? 'image' : ['glb', 'gltf'].includes(ext) ? 'model' : 'unknown';
+          : ['png', 'jpg', 'jpeg', 'gif', 'svg'].includes(ext) ? 'image' : 'unknown';
         if (kind === 'unknown') continue;
         const url = URL.createObjectURL(f);
         const asset: Asset = {

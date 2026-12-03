@@ -14,6 +14,11 @@ export interface Clip {
   id: string; trackId: string; assetId: string | null; name: string; type: ClipType;
   start: number; duration: number; in: number; out: number;
   properties: ClipProperties; keyframes: Keyframe[];
+  /** Character Studio identity link (Phase 4): when set, this clip is an
+   * instance of the CharacterProfile with this id. The profile lives in
+   * project.characters, so the same character keeps one identity (palette,
+   * views, expressions, versions) across every scene/clip that references it. */
+  characterId?: string | null;
 }
 
 export interface Track {
@@ -26,9 +31,73 @@ export interface Asset {
   thumbnail: string | null; mime: string;
 }
 
+/* ---------------- Character Studio (Phase 4) ----------------
+ * A CharacterProfile is the persistent identity of one character inside a
+ * project. It is stored in project.characters (inside the .nxcs file), and
+ * timeline clips reference it via Clip.characterId — so the same character
+ * keeps the same palette, turnaround views, expressions and version history
+ * in every scene. Older projects may carry the legacy minimal shape
+ * (id/name/description/colorPalette/expressions/assetIds only);
+ * normalizeCharacter() in shared/characters.ts upgrades those on load. */
+
+export type CharacterViewSlot = 'front' | 'side' | 'back' | 'threeQuarter';
+export const CHARACTER_VIEW_SLOTS: CharacterViewSlot[] = ['front', 'side', 'back', 'threeQuarter'];
+
+/** Turnaround view slots — each holds an asset id (image) or null. */
+export interface CharacterViews {
+  front: string | null; side: string | null; back: string | null; threeQuarter: string | null;
+}
+
+export interface CharacterProportions {
+  /** Stature in cm (60–220). */
+  heightCm: number;
+  /** Build 0 (slim) – 100 (heavy). */
+  build: number;
+  /** Head size 0 (small) – 100 (large/chibi). */
+  headSize: number;
+}
+
+export interface CharacterFace {
+  eyes: string; mouth: string; hair: string;
+}
+
+/** Immutable snapshot of a character's appearance fields + image refs. */
+export interface CharacterSnapshot {
+  name: string; description: string; clothing: string;
+  colorPalette: string[];
+  proportions: CharacterProportions;
+  face: CharacterFace;
+  voiceProfile: string;
+  expressions: string[];
+  defaultExpressionPresetId: string | null;
+  defaultPosePresetId: string | null;
+  views: CharacterViews;
+  primaryAssetId: string | null;
+  cutoutAssetId: string | null;
+  assetIds: string[];
+}
+
+export interface CharacterVersion {
+  id: string; at: string; note: string; snapshot: CharacterSnapshot;
+}
+
 export interface CharacterProfile {
   id: string; name: string; description: string; colorPalette: string[];
   expressions: string[]; assetIds: string[];
+  /* Phase 4 fields (optional in the type so legacy .nxcs profiles still
+   * type-check; normalizeCharacter fills them with real defaults). */
+  clothing?: string;
+  proportions?: CharacterProportions;
+  face?: CharacterFace;
+  /** Voice assignment only — speech synthesis is a later provider phase. */
+  voiceProfile?: string;
+  views?: CharacterViews;
+  primaryAssetId?: string | null;
+  /** Asset id of the chroma-keyed cutout PNG, when one has been saved. */
+  cutoutAssetId?: string | null;
+  defaultExpressionPresetId?: string | null;
+  defaultPosePresetId?: string | null;
+  versions?: CharacterVersion[];
 }
 
 export interface ProjectSettings {
@@ -61,9 +130,8 @@ export interface ExportOptions {
 export interface ExportProgress { percent: number; stage: string; timeSec: number; }
 
 export const FEATURE_FLAGS = {
-  characterStudio: { phase: 4, enabled: false, label: 'Character Studio' },
+  characterStudio: { phase: 4, enabled: true, label: 'Character Studio (profiles, turnaround views, chroma-key cutout, expressions/poses, version history)' },
   animationEngine: { phase: 5, enabled: true, label: 'Animation Engine (keyframes, presets, facial, lip-sync) — delivered by src/features/animation' },
-  sceneBuilder3d: { phase: 8, enabled: false, label: '3D Scene Builder (Babylon.js)' },
   documentaryMode: { phase: 8, enabled: false, label: 'Documentary Mode' },
   audioStudioAdvanced: { phase: 8, enabled: false, label: 'Advanced Audio Studio (EQ, TTS providers)' },
   templatesMarketplace: { phase: 8, enabled: false, label: 'Template Library' },

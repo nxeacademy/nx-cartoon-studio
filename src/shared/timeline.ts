@@ -62,10 +62,15 @@ export function moveClip(clip: Clip, newStart: number): Clip {
 export function splitClip(clip: Clip, atTime: number): [Clip, Clip] | null {
   const local = atTime - clip.start;
   if (local <= 0.05 || local >= clip.duration - 0.05) return null;
-  const left: Clip = { ...clip, duration: local, out: clip.in + local, keyframes: clip.keyframes.filter(k => k.time < local) };
+  // Keyframe times are ABSOLUTE timeline times everywhere in the app
+  // (sampleTransformProps, addTransformKeyframes and the animation
+  // engine's converters all treat them that way). The old code filtered
+  // and re-based them as if they were clip-local, which silently
+  // corrupted every keyframe on the right-hand clip after a split.
+  const left: Clip = { ...clip, duration: local, out: clip.in + local, keyframes: clip.keyframes.filter(k => k.time < atTime) };
   const right: Clip = {
     ...clip, id: uid(), start: atTime, duration: clip.duration - local,
-    in: clip.in + local, keyframes: clip.keyframes.filter(k => k.time >= local).map(k => ({ ...k, time: k.time - local })),
+    in: clip.in + local, keyframes: clip.keyframes.filter(k => k.time >= atTime),
   };
   return [left, right];
 }

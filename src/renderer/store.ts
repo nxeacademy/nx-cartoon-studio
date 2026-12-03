@@ -43,6 +43,10 @@ interface State {
   setOpenPanel(p: PanelId | null): void;
   keyframeRecord: boolean;
   setKeyframeRecord(b: boolean): void;
+  /** Onion skin (Phase 5): ghost the poses at the neighbouring keyframe
+   * stamps in the preview + rig editor. UI state only — not saved. */
+  onionSkin: boolean;
+  setOnionSkin(b: boolean): void;
   sidePanelTab: 'animate' | 'properties';
   setSidePanelTab(t: 'animate' | 'properties'): void;
   setClipProps(id: string, patch: Partial<Clip['properties']>, commit?: boolean): void;
@@ -133,6 +137,8 @@ export const useStore = create<State>((set, get) => {
     setOpenPanel: p => set({ openPanel: p }),
     keyframeRecord: false,
     setKeyframeRecord: b => set({ keyframeRecord: b }),
+    onionSkin: false,
+    setOnionSkin: b => set({ onionSkin: b }),
     sidePanelTab: 'animate',
     setSidePanelTab: t => set({ sidePanelTab: t }),
     setClipProps: (id, patch, doCommit = true) => {

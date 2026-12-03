@@ -1,15 +1,20 @@
 import type { VisemeId } from './visemes';
+import { lookupWordVisemes } from './dictionary';
 
 /**
  * Text → viseme mapping for English and Bangla.
  *
- * The mapper walks the text once and emits one "unit" per spoken beat:
- * a viseme for a syllable-ish chunk, or a pause for spaces/punctuation.
+ * The text is split into words and pauses. Each WORD is first looked up
+ * in the pronunciation dictionary (dictionary.ts) — a hit produces the
+ * stored viseme sequence (units flagged `dict: true`); a miss falls
+ * back to the grapheme rules below, which walk the word's characters
+ * and emit one unit per spoken beat. Pauses (spaces/punctuation,
+ * including the Bangla danda ।) close the mouth, as before.
  * Consecutive identical visemes are collapsed (co-articulation).
  * Full mapping tables are documented in README.md in this folder.
  */
 export type LipUnit =
-  | { kind: 'viseme'; viseme: VisemeId; source: string }
+  | { kind: 'viseme'; viseme: VisemeId; source: string; dict?: boolean }
   | { kind: 'pause'; source: string };
 
 // ---------------------------------------------------------------- English
@@ -74,10 +79,9 @@ function pushPause(units: LipUnit[], source: string): void {
   units.push({ kind: 'pause', source });
 }
 
-/** Convert dialogue text (English, Bangla, or mixed) into lip units. */
-export function textToLipUnits(text: string): LipUnit[] {
-  const units: LipUnit[] = [];
-  const chars = [...text];
+/** Grapheme-rule fallback: map one word's characters to lip units. */
+function mapWordGraphemes(word: string, units: LipUnit[]): void {
+  const chars = [...word];
   let i = 0;
   while (i < chars.length) {
     const ch = chars[i];
@@ -110,5 +114,31 @@ export function textToLipUnits(text: string): LipUnit[] {
     // Digits / unknown symbols: skip without a beat
     i++;
   }
+}
+
+/** Convert dialogue text (English, Bangla, or mixed) into lip units. */
+export function textToLipUnits(text: string): LipUnit[] {
+  const units: LipUnit[] = [];
+  const chars = [...text];
+  let word = '';
+  const flushWord = () => {
+    if (!word) return;
+    const dict = lookupWordVisemes(word);
+    if (dict) {
+      for (const viseme of dict) {
+        pushViseme(units, viseme, word); // collapses repeats — co-articulation
+        const u = units[units.length - 1];
+        if (u && u.kind === 'viseme') u.dict = true;
+      }
+    } else {
+      mapWordGraphemes(word, units);
+    }
+    word = '';
+  };
+  for (const ch of chars) {
+    if (PAUSE_CHARS.has(ch)) { flushWord(); pushPause(units, ch); }
+    else word += ch;
+  }
+  flushWord();
   return units;
 }

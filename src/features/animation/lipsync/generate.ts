@@ -20,6 +20,8 @@ export interface LipSyncResult {
   visemeTimeline: Array<{ time: number; viseme: VisemeId | 'pause'; source: string }>;
   duration: number;
   units: LipUnit[];
+  /** Words that were matched by the pronunciation dictionary (Phase 5). */
+  dictionaryWords: string[];
 }
 
 const REST = VISEMES.rest;
@@ -83,7 +85,10 @@ export function generateLipSync(
   if (options.includeJaw ?? true) {
     tracks.push({ bone: 'jaw', property: 'y', keyframes: jawKeys });
   }
-  return { tracks, visemeTimeline, duration, units };
+  const dictionaryWords = [...new Set(
+    units.filter((u) => u.kind === 'viseme' && u.dict).map((u) => (u as { source: string }).source),
+  )];
+  return { tracks, visemeTimeline, duration, units, dictionaryWords };
 }
 
 export interface AmplitudeOptions {

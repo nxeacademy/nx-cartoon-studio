@@ -23,6 +23,24 @@ describe('splitClip', () => {
     expect(splitClip(makeClip(), 6)).toBeNull();
     expect(splitClip(makeClip(), 10)).toBeNull();
   });
+  it('keeps keyframes at their ABSOLUTE times on both halves (Phase 5 regression)', () => {
+    // Everywhere else (sampleTransformProps, preset/lip-sync converters)
+    // keyframe.time is an absolute timeline time. The old splitClip
+    // filtered by clip-local time and re-based the right half, silently
+    // corrupting animation after any split.
+    const c = makeClip({
+      keyframes: [
+        { id: 'k1', time: 2.5, property: 'head.rotation', value: 5, easing: 'linear' },
+        { id: 'k2', time: 3.9, property: 'head.rotation', value: 9, easing: 'linear' },
+        { id: 'k3', time: 4.0, property: 'head.rotation', value: 12, easing: 'linear' },
+        { id: 'k4', time: 5.5, property: 'mouth.scaleY', value: 0.7, easing: 'linear' },
+      ],
+    });
+    const [l, r] = splitClip(c, 4)!;
+    expect(l.keyframes.map(k => k.id)).toEqual(['k1', 'k2']);
+    expect(r.keyframes.map(k => k.id)).toEqual(['k3', 'k4']);
+    expect(r.keyframes.map(k => k.time)).toEqual([4.0, 5.5]); // unchanged absolute times
+  });
 });
 
 describe('clampTrim', () => {

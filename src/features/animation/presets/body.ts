@@ -279,7 +279,11 @@ export const BODY_PRESETS: AnimationPreset[] = [
       holdTrack('root', 'rotation', 90, 1.4),
       sineTrack('upperArm.L', 'rotation', { duration: 1.4, cycles: 1, amplitude: 72, offset: -85 }),
       sineTrack('upperArm.R', 'rotation', { duration: 1.4, cycles: 1, amplitude: 72, offset: 85, phase: PI }),
-      sineTrack('torso', 'rotation', { duration: 1.4, cycles: 1, amplitude: 10, offset: 90 }),
+      // Body roll is RELATIVE to the horizontal root (root.rotation is
+      // already held at 90°): the old offset of 90 double-applied it, so
+      // the sampled torso pointed straight down (180° total) and the
+      // figure folded in half. Fixed by the Phase 5 preset audit.
+      sineTrack('torso', 'rotation', { duration: 1.4, cycles: 1, amplitude: 10 }),
       sineTrack('upperLeg.L', 'rotation', { duration: 1.4, cycles: 3, amplitude: 13 }),
       sineTrack('upperLeg.R', 'rotation', { duration: 1.4, cycles: 3, amplitude: 13, phase: PI }),
       sineTrack('lowerLeg.L', 'rotation', { duration: 1.4, cycles: 3, amplitude: 10, offset: 8, phase: 0.5 }),

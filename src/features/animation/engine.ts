@@ -1,7 +1,9 @@
 import { applyEasing } from './easing';
 import {
-  NEUTRAL_POSE, type AnimationPreset, type Keyframe, type Pose, type PropertyTrack,
+  ALL_BONES, ANIM_PROPERTIES, NEUTRAL_POSE,
+  type AnimationPreset, type AnimProperty, type BoneId, type EasingName, type Keyframe, type Pose, type PropertyTrack,
 } from './types';
+import { completePose } from './rig';
 import type { Keyframe as ClipKeyframe } from '../../shared/types';
 
 /** Sort keyframes by time and drop exact duplicates (last one wins). */
@@ -118,6 +120,118 @@ export function presetToClipKeyframes(preset: AnimationPreset, startOffset = 0):
     }
   }
   return out.sort((a, b) => a.time - b.time);
+}
+
+/* ------------------------------------------------------------------ *
+ * Clip-keyframe ⇄ rig bridge (Phase 5). Clip keyframes store ABSOLUTE
+ * timeline times and "bone.property" property names; the rig engine
+ * works in clip-local times. These helpers convert and edit safely.
+ * ------------------------------------------------------------------ */
+
+/** Group a clip's "bone.property" keyframes into rig PropertyTracks
+ * with clip-local times (absolute − clipStart). Non-rig keyframes
+ * (transform props like "x") are ignored. */
+export function clipKeyframesToTracks(keyframes: ClipKeyframe[], clipStart: number): PropertyTrack[] {
+  const byKey = new Map<string, PropertyTrack>();
+  for (const kf of keyframes) {
+    const dot = kf.property.lastIndexOf('.');
+    if (dot <= 0) continue;
+    const bone = kf.property.slice(0, dot) as BoneId;
+    const property = kf.property.slice(dot + 1) as AnimProperty;
+    if (!ALL_BONES.includes(bone) || !ANIM_PROPERTIES.includes(property)) continue;
+    const key = `${bone}|${property}`;
+    let track = byKey.get(key);
+    if (!track) { track = { bone, property, keyframes: [] }; byKey.set(key, track); }
+    track.keyframes.push({ time: kf.time - clipStart, value: kf.value, easing: (kf.easing as EasingName) || 'linear' });
+  }
+  return [...byKey.values()].map(normalizeTrack);
+}
+
+/** Sample the rig pose stored on a clip at an absolute timeline time. */
+export function sampleClipPose(
+  clip: { keyframes: ClipKeyframe[]; start: number },
+  atTime: number,
+): Pose {
+  return sampleTracks(clipKeyframesToTracks(clip.keyframes, clip.start), atTime - clip.start);
+}
+
+/**
+ * Flatten a pose into clip keyframes at an absolute time. The pose is
+ * completed against NEUTRAL_POSE first, so consecutive pose keyframes
+ * interpolate every channel (a channel missing from a later pose
+ * keyframe would otherwise hold its earlier value forever).
+ * `extraProps` adds clip-specific "bone.property" channels already
+ * present on the clip (e.g. lip-sync's mouth.round if it were ever
+ * dropped from the neutral set) so they stay continuous too.
+ */
+export function poseToClipKeyframes(
+  pose: Pose,
+  absoluteTime: number,
+  easing: EasingName = 'easeInOut',
+  extraProps: string[] = [],
+): ClipKeyframe[] {
+  const full = completePose(pose);
+  const out: ClipKeyframe[] = [];
+  const seen = new Set<string>();
+  for (const [bone, props] of Object.entries(full)) {
+    for (const [prop, value] of Object.entries(props ?? {})) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) continue;
+      const property = `${bone}.${prop}`;
+      seen.add(property);
+      out.push({ id: `pose-${kfSeq++}`, time: absoluteTime, property, value, easing });
+    }
+  }
+  for (const property of extraProps) {
+    if (seen.has(property)) continue;
+    const dot = property.lastIndexOf('.');
+    const bone = property.slice(0, dot) as BoneId;
+    const prop = property.slice(dot + 1) as AnimProperty;
+    const neutral = NEUTRAL_POSE[bone]?.[prop];
+    if (typeof neutral === 'number') {
+      out.push({ id: `pose-${kfSeq++}`, time: absoluteTime, property, value: neutral, easing });
+    }
+  }
+  return out.sort((a, b) => a.time - b.time);
+}
+
+/** Replace keyframes that share a property and sit within `eps` seconds
+ * of an added keyframe's time; returns a new sorted array. */
+export function upsertClipKeyframes(existing: ClipKeyframe[], added: ClipKeyframe[], eps = 0.02): ClipKeyframe[] {
+  const kept = existing.filter(
+    (k) => !added.some((a) => a.property === k.property && Math.abs(a.time - k.time) <= eps),
+  );
+  return [...kept, ...added].sort((a, b) => a.time - b.time);
+}
+
+/** Remove every keyframe within `eps` seconds of `time`. */
+export function removeClipKeyframesAt(keyframes: ClipKeyframe[], time: number, eps = 0.02): ClipKeyframe[] {
+  return keyframes.filter((k) => Math.abs(k.time - time) > eps);
+}
+
+/** Set the segment easing on every keyframe at ~`time` (the easing stored
+ * on a keyframe drives the segment FROM it to the next keyframe). */
+export function setClipKeyframesEasing(keyframes: ClipKeyframe[], time: number, easing: EasingName, eps = 0.02): ClipKeyframe[] {
+  return keyframes.map((k) => (Math.abs(k.time - time) <= eps ? { ...k, easing } : k));
+}
+
+/** Sorted unique keyframe times (rounded to centiseconds) on a clip. */
+export function clipKeyframeTimes(keyframes: ClipKeyframe[]): number[] {
+  const set = new Set<number>();
+  for (const k of keyframes) set.add(Math.round(k.time * 100) / 100);
+  return [...set].sort((a, b) => a - b);
+}
+
+/** Nearest keyframe times strictly before/after `time` (for onion skin). */
+export function neighborKeyframeTimes(
+  keyframes: ClipKeyframe[], time: number, eps = 0.02,
+): { prev: number | null; next: number | null } {
+  let prev: number | null = null;
+  let next: number | null = null;
+  for (const t of clipKeyframeTimes(keyframes)) {
+    if (t < time - eps) prev = t;
+    else if (t > time + eps && next === null) next = t;
+  }
+  return { prev, next };
 }
 
 /** Convert loose tracks (lip-sync / blink output) to clip keyframes too. */

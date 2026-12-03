@@ -430,7 +430,7 @@ function CharacterEditor({ character }: { character: CharacterProfile }) {
                   </select>
                 </label>
                 <p className="text-[11px] text-nx-muted leading-relaxed">
-                  These are the real presets from the animation module (43 stored). Applying animation in the
+                  These are the real presets from the animation module ({ALL_PRESETS.length} stored). Applying animation in the
                   editor's Animation panel writes their keyframes onto this character's clips.
                 </p>
               </div>

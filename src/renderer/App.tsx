@@ -11,8 +11,14 @@ import { useStore, type PanelId } from './store';
 import CharacterStudio from './CharacterStudio';
 import FloatingPanel, { type PanelVariant } from './FloatingPanel';
 import { bridge } from './bridge';
-import { AnimationPresetLibrary, LipSyncPanel, BlinkPanel, presetToClipKeyframes, tracksToClipKeyframes } from '../features/animation';
-import type { AnimationPreset, PropertyTrack } from '../features/animation';
+import {
+  ALL_PRESETS, AnimationPresetLibrary, LipSyncPanel, BlinkPanel, FrameStrip, RigEditor,
+  bodyPoseTransform, clipKeyframeTimes, neighborKeyframeTimes, poseToClipKeyframes,
+  presetToClipKeyframes, removeClipKeyframesAt, sampleClipPose, setClipKeyframesEasing,
+  tracksToClipKeyframes, upsertClipKeyframes,
+} from '../features/animation';
+import type { AnimationPreset, EasingName, Pose, PropertyTrack } from '../features/animation';
+import PixiCharacterStage, { type PixiStageState } from './PixiCharacterStage';
 import type { AiSettings, Asset, Clip, Project } from '@shared/types';
 import { FEATURE_FLAGS } from '@shared/types';
 import { clipsAtTime, formatTimecode, projectDuration, sampleTransformProps } from '@shared/timeline';
@@ -232,7 +238,8 @@ function AiAutoEditPanel() {
 
 /* ---------------- Preview ---------------- */
 function Preview() {
-  const { project, playhead, playing, setPlayhead, setPlaying, setProjectSettings, selectedClipId } = useStore();
+  const { project, playhead, playing, setPlayhead, setPlaying, setProjectSettings, selectedClipId, onionSkin } = useStore();
+  const [pixiState, setPixiState] = useState<PixiStageState>('loading');
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -322,6 +329,23 @@ function Preview() {
     window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp);
   };
 
+  // Character layer geometry + pose: the clip transform keyframes AND
+  // the rig pose stored on the clip (Phase 5). The PixiJS stage renders
+  // these sprites on WebGL when ready; the DOM layer below is both the
+  // loading state and the permanent fallback if WebGL/textures fail —
+  // and in Pixi mode it becomes the transparent drag hit-layer.
+  const charClips = active.filter(c => c.type === 'character');
+  const charPoseStyle = (c: Clip, atTime: number): React.CSSProperties => {
+    const vp = sampleTransformProps(c, atTime);
+    const bt = bodyPoseTransform(sampleClipPose(c, atTime));
+    const a = assetOf(c);
+    const aspect = a && a.width > 0 && a.height > 0 ? a.width / a.height : 1;
+    return {
+      height: '46%', aspectRatio: a && a.width > 0 && a.height > 0 ? `${a.width} / ${a.height}` : '1', left: `${18 + (c.start * 13) % 52}%`, bottom: '4%', opacity: vp.opacity,
+      transform: `translate(${vp.x}px, ${vp.y}px) translate(${(bt.dx * 100) / (175 * aspect)}%, ${(bt.dy * 100) / 175}%) scale(${vp.scale * bt.scale})${vp.flipX ? ' scaleX(-1)' : ''} rotate(${vp.rotation + bt.rotation}deg)`,
+    };
+  };
+
   const fullscreen = () => { if (wrapRef.current) void wrapRef.current.requestFullscreen?.(); };
   const snapshot = () => {
     const v = videoRef.current;
@@ -359,6 +383,7 @@ function Preview() {
       </div>
       <div ref={wrapRef} className="flex-1 flex items-center justify-center bg-black/40 px-3 min-h-[220px]">
         <div className="relative bg-[#141038] overflow-hidden rounded-md shadow-2xl" style={{ aspectRatio: `${project.width}/${project.height}`, maxHeight: '100%', width: 'min(100%, calc((100vh - 430px) * 16 / 9))', minWidth: 320 }}>
+          <PixiCharacterStage onStateChange={setPixiState} />
           {videoClip && assetOf(videoClip) && (() => { const vp = sampleTransformProps(videoClip, playhead); return (
             <video ref={videoRef} src={assetUrl(assetOf(videoClip)!)} className="absolute inset-0 w-full h-full object-contain"
               style={{ transform: `translate(${vp.x}px, ${vp.y}px) scale(${vp.scale}) rotate(${vp.rotation}deg)`, opacity: vp.opacity }} />
@@ -367,13 +392,31 @@ function Preview() {
             <img src={assetUrl(assetOf(imageClip)!)} alt={imageClip.name} className="absolute inset-0 w-full h-full object-cover"
               style={{ opacity: ip.opacity, transform: `translate(${ip.x}px, ${ip.y}px) scale(${ip.scale}) rotate(${ip.rotation}deg)` }} />
           ); })()}
-          {!videoClip && active.filter(c => c.type === 'character').map(c => assetOf(c) ? (() => { const cp = sampleTransformProps(c, playhead); return (
-            <img key={c.id} src={thumbUrl(assetOf(c)!) || assetUrl(assetOf(c)!)} alt={c.name}
-              onMouseDown={e => onCharMouseDown(e, c)}
-              title={`${c.name} — drag to move${useStore.getState().keyframeRecord ? ' (keyframe record ON: drop writes a keyframe)' : ''}`}
-              className={`absolute rounded-lg shadow-xl cursor-move ${selectedClipId === c.id ? 'ring-2 ring-violet-300 shadow-[0_0_16px_rgba(139,92,246,.8)]' : ''}`}
-              style={{ height: '46%', left: `${18 + (c.start * 13) % 52}%`, bottom: '4%', opacity: cp.opacity, transform: `translate(${cp.x}px, ${cp.y}px) scale(${cp.scale})${cp.flipX ? ' scaleX(-1)' : ''} rotate(${cp.rotation}deg)` }} />
-          ); })() : null)}
+          {!videoClip && charClips.map(c => assetOf(c) ? (
+            pixiState === 'ready' ? (
+              <div key={c.id} data-char-hit={c.id} onMouseDown={e => onCharMouseDown(e, c)}
+                title={`${c.name} — drag to move${useStore.getState().keyframeRecord ? ' (keyframe record ON: drop writes a keyframe)' : ''}`}
+                className={`absolute rounded-lg cursor-move ${selectedClipId === c.id ? 'ring-2 ring-violet-300 shadow-[0_0_16px_rgba(139,92,246,.8)]' : ''}`}
+                style={{ ...charPoseStyle(c, playhead), zIndex: 4 }} />
+            ) : (
+              <img key={c.id} src={thumbUrl(assetOf(c)!) || assetUrl(assetOf(c)!)} alt={c.name}
+                onMouseDown={e => onCharMouseDown(e, c)}
+                title={`${c.name} — drag to move${useStore.getState().keyframeRecord ? ' (keyframe record ON: drop writes a keyframe)' : ''}`}
+                className={`absolute rounded-lg shadow-xl cursor-move ${selectedClipId === c.id ? 'ring-2 ring-violet-300 shadow-[0_0_16px_rgba(139,92,246,.8)]' : ''}`}
+                style={{ ...charPoseStyle(c, playhead), zIndex: 2 }} />
+            )
+          ) : null)}
+          {!videoClip && onionSkin && (() => {
+            const sel = charClips.find(c => c.id === selectedClipId);
+            if (!sel || !assetOf(sel)) return null;
+            const { prev, next } = neighborKeyframeTimes(sel.keyframes, playhead);
+            const ghost = (t: number | null, kind: 'prev' | 'next') => t === null ? null : (
+              <img key={kind} data-onion={kind} src={thumbUrl(assetOf(sel)!) || assetUrl(assetOf(sel)!)} alt=""
+                className="absolute rounded-lg pointer-events-none"
+                style={{ ...charPoseStyle(sel, t), opacity: kind === 'prev' ? 0.3 : 0.18, filter: 'saturate(.35)', zIndex: 3 }} />
+            );
+            return <>{ghost(prev, 'prev')}{ghost(next, 'next')}</>;
+          })()}
           {!videoClip && !imageClip && (
             <div className="absolute inset-0 flex flex-col items-center justify-center text-nx-muted gap-2 p-6 text-center">
               <Film size={34} />
@@ -382,7 +425,7 @@ function Preview() {
           )}
           {textClips.map(c => (
             <div key={c.id} className="absolute left-0 right-0 bottom-[8%] text-center pointer-events-none px-4"
-              style={{ opacity: c.properties.opacity, transform: `translate(${c.properties.x}px, ${c.properties.y}px) scale(${c.properties.scale}) rotate(${c.properties.rotation}deg)` }}>
+              style={{ opacity: c.properties.opacity, zIndex: 5, transform: `translate(${c.properties.x}px, ${c.properties.y}px) scale(${c.properties.scale}) rotate(${c.properties.rotation}deg)` }}>
               <span style={{ fontSize: Math.max(14, c.properties.fontSize * 0.45), color: c.properties.color, fontFamily: c.properties.fontFamily, textShadow: '0 2px 8px rgba(0,0,0,.7)', fontWeight: 700 }}>{c.properties.text}</span>
             </div>
           ))}
@@ -605,6 +648,17 @@ function Timeline() {
                         {(clip.type === 'video' || clip.type === 'image') && <span className="text-[10px] truncate drop-shadow-[0_1px_2px_rgba(0,0,0,.9)] font-medium">{asset?.name || clip.name}</span>}
                         {clip.type === 'audio' && <span className="text-[9.5px] truncate text-sky-200/90 pl-1">{asset?.name || clip.name}</span>}
                       </div>
+                      {clip.keyframes.length > 0 && (
+                        <div className="absolute inset-x-0 bottom-0 h-[7px] pointer-events-none" aria-hidden>
+                          {[...new Set(clip.keyframes.map(k => Math.round(k.time * 100) / 100))]
+                            .filter(t => t >= clip.start - 0.001 && t <= clip.start + clip.duration + 0.001)
+                            .map(t => (
+                              <span key={t} data-kf-marker="" title={`Keyframe at ${t.toFixed(2)}s`}
+                                className="absolute bottom-[1px] w-[5px] h-[5px] rotate-45 bg-[#F5C542] shadow-[0_0_4px_rgba(245,197,66,.9)]"
+                                style={{ left: (t - clip.start) * pxPerSec - 2.5 }} />
+                            ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1071,6 +1125,129 @@ function SettingsPanel() {
   );
 }
 
+/** Shared FrameStrip wiring for one character clip — used by the docked
+ * Animation panel and the Animation Studio's rig section so both offer
+ * identical frame tools: scrub, onion skin, pose-keyframe add/delete at
+ * the playhead, and per-stamp segment easing. All writes go through
+ * updateClip, so the track-lock guard and undo history apply. */
+function frameStripPropsFor(clip: Clip) {
+  const s = useStore.getState();
+  const locked = !!s.project.tracks.find(t => t.id === clip.trackId)?.locked;
+  return {
+    clipName: clip.name, clipStart: clip.start, clipDuration: clip.duration, fps: s.project.fps,
+    keyframeTimes: clipKeyframeTimes(clip.keyframes),
+    playhead: s.playhead, onionSkin: s.onionSkin, disabled: locked,
+    onToggleOnion: (v: boolean) => s.setOnionSkin(v),
+    onSeek: (t: number) => s.setPlayhead(t),
+    onAddPoseKeyframe: () => {
+      const st = useStore.getState();
+      const c = st.project.clips.find(x => x.id === clip.id); if (!c) return;
+      // Clamp into the clip's range — a pose stamp outside the clip
+      // would never be sampled.
+      const t = Math.min(Math.max(st.playhead, c.start), c.start + c.duration);
+      const rigProps = [...new Set(c.keyframes.map(k => k.property).filter(p => p.includes('.')))];
+      const added = poseToClipKeyframes(sampleClipPose(c, t), t, 'easeInOut', rigProps);
+      st.updateClip(c.id, { keyframes: upsertClipKeyframes(c.keyframes, added) });
+      st.setNotice(`Pose keyframe written on "${c.name}" at ${t.toFixed(2)}s (${added.length} channels).`);
+    },
+    onDeleteKeyframesAtPlayhead: () => {
+      const st = useStore.getState();
+      const c = st.project.clips.find(x => x.id === clip.id); if (!c) return;
+      const kept = removeClipKeyframesAt(c.keyframes, st.playhead);
+      st.updateClip(c.id, { keyframes: kept });
+      st.setNotice(`Removed ${c.keyframes.length - kept.length} keyframe(s) at ${st.playhead.toFixed(2)}s on "${c.name}".`);
+    },
+    onSetEasing: (easing: EasingName) => {
+      const st = useStore.getState();
+      const c = st.project.clips.find(x => x.id === clip.id); if (!c) return;
+      st.updateClip(c.id, { keyframes: setClipKeyframesEasing(c.keyframes, st.playhead, easing) });
+      st.setNotice(`Segment easing "${easing}" set at ${st.playhead.toFixed(2)}s on "${c.name}".`);
+    },
+  };
+}
+
+/** Animation Studio rig section (Phase 5): the visual skeleton editor
+ * over the selected character clip's real art, plus the frame strip.
+ * Dragging a joint previews the pose live; releasing writes the pose as
+ * editable keyframes at the playhead (one undo step). Presets applied
+ * from the library below land on the same clip, so the rig immediately
+ * shows preset poses at the playhead too. */
+function RigStudioSection() {
+  const s = useStore();
+  const { project, playhead } = s;
+  const charClips = project.clips.filter(c => c.type === 'character');
+  const [targetId, setTargetId] = useState<string | null>(null);
+  const [override, setOverride] = useState<Pose | null>(null);
+  const target = charClips.find(c => c.id === targetId) || charClips.find(c => c.id === s.selectedClipId) || charClips[0];
+  useEffect(() => { setOverride(null); }, [playhead, target?.id]);
+  // Posing happens at the playhead — if it sits outside the chosen clip,
+  // move it inside so the sampled pose and the written stamp line up.
+  useEffect(() => {
+    if (!target) return;
+    const st = useStore.getState();
+    if (st.playhead < target.start || st.playhead >= target.start + target.duration) {
+      st.setPlayhead(target.start + Math.min(0.5, target.duration / 2));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target?.id]);
+
+  if (!target) {
+    return (
+      <div className="rounded-2xl border border-nx-border bg-nx-panel2 p-3 mt-3">
+        <div className="font-semibold text-[13px]">Rig / Skeleton Editor</div>
+        <p className="text-[12px] text-nx-muted mt-1 leading-relaxed">No character clips yet. Add a character in Character Studio (or click a character image in the Media Library) and it will appear on the Character track — then pose it here, bone by bone.</p>
+      </div>
+    );
+  }
+  const asset = project.assets.find(a => a.id === target.assetId);
+  const locked = !!project.tracks.find(t => t.id === target.trackId)?.locked;
+  const sampled = sampleClipPose(target, playhead);
+  const pose = override ?? sampled;
+  const { prev, next } = neighborKeyframeTimes(target.keyframes, playhead);
+  const commitPose = (p: Pose) => {
+    const st = useStore.getState();
+    const c = st.project.clips.find(x => x.id === target.id); if (!c) return;
+    const t = Math.min(Math.max(st.playhead, c.start), c.start + c.duration);
+    const rigProps = [...new Set(c.keyframes.map(k => k.property).filter(pr => pr.includes('.')))];
+    const added = poseToClipKeyframes(p, t, 'easeInOut', rigProps);
+    st.updateClip(c.id, { keyframes: upsertClipKeyframes(c.keyframes, added) });
+    setOverride(null);
+    st.setNotice(`Pose keyframe written on "${c.name}" at ${t.toFixed(2)}s — drag the playhead to see it interpolate.`);
+  };
+  return (
+    <div className="rounded-2xl border border-nx-border bg-nx-panel2 p-3 mt-3" data-testid="rig-studio">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="font-semibold text-[13px]">Rig / Skeleton Editor</span>
+        <select value={target.id} onChange={e => { setTargetId(e.target.value); s.select(e.target.value); }} className="nx-field px-2 py-1 text-[12px]">
+          {charClips.map(c => <option key={c.id} value={c.id}>{c.name} ({c.start.toFixed(1)}s–{(c.start + c.duration).toFixed(1)}s)</option>)}
+        </select>
+        <span className="text-[11.5px] text-nx-muted tabular-nums">playhead {playhead.toFixed(2)}s · frame {Math.floor(playhead * project.fps)}</span>
+        <span className="flex-1" />
+        <button className="px-2 py-1 rounded-md bg-nx-panel3 text-[11.5px]" onClick={() => s.setPlayhead(Math.max(target.start, playhead - 1 / project.fps))} title="Previous frame">‹ frame</button>
+        <button className="px-2 py-1 rounded-md bg-nx-panel3 text-[11.5px]" onClick={() => s.setPlaying(!s.playing)} title="Play/pause">{s.playing ? 'Pause' : 'Play'}</button>
+        <button className="px-2 py-1 rounded-md bg-nx-panel3 text-[11.5px]" onClick={() => s.setPlayhead(Math.min(target.start + target.duration, playhead + 1 / project.fps))} title="Next frame">frame ›</button>
+      </div>
+      <div className="mt-2.5">
+        <RigEditor
+          imageUrl={asset ? assetUrl(asset) : null}
+          imageAspect={asset && asset.width > 0 && asset.height > 0 ? asset.width / asset.height : 1}
+          pose={pose}
+          prevPose={s.onionSkin && prev !== null ? sampleClipPose(target, prev) : null}
+          nextPose={s.onionSkin && next !== null ? sampleClipPose(target, next) : null}
+          onionSkin={s.onionSkin}
+          disabled={locked}
+          onPoseDrag={setOverride}
+          onPoseCommit={commitPose}
+        />
+      </div>
+      <div className="mt-3 border-t border-nx-border pt-2.5">
+        <FrameStrip {...frameStripPropsFor(target)} />
+      </div>
+      <p className="text-[11px] text-nx-muted mt-2 leading-relaxed">Flat character art cannot bend its limbs — the sprite in the preview follows the body-level bones (root/torso/head) while the full pose, limbs included, is stored as keyframes and drawn exactly by this skeleton. Applying a preset below writes its keyframes onto this clip, and the rig shows the resulting pose at the playhead.</p>
+    </div>
+  );
+}
+
 function AnimationPanel() {
   const { project, selectedClipId, setNotice } = useStore();
 
@@ -1105,8 +1282,9 @@ function AnimationPanel() {
 
   return (
     <div className="p-4">
-      <p className="text-nx-muted text-[12.5px] leading-relaxed">Real keyframe animation module (src/features/animation): 43 presets, live stick-figure preview, facial/blink tracks and Bangla + English lip-sync. Applying writes real, editable keyframes onto the selected clip — or creates a new clip on the Character track (INTEGRATION.md §2).</p>
+      <p className="text-nx-muted text-[12.5px] leading-relaxed">Real keyframe animation module (src/features/animation): {ALL_PRESETS.length} presets, a visual rig editor over the character art, live stick-figure preview, facial/blink tracks and Bangla + English lip-sync with a pronunciation dictionary. Applying writes real, editable keyframes onto the selected clip — or creates a new clip on the Character track (INTEGRATION.md §2).</p>
       <p className="text-[12px] text-nx-muted mt-2">Target: {project.clips.find(c => c.id === selectedClipId) ? `selected clip "${project.clips.find(c => c.id === selectedClipId)!.name}"` : 'no clip selected — a new Character-track clip will be created at the playhead.'}</p>
+      <RigStudioSection />
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 mt-3 items-start">
         <div className="rounded-2xl border border-nx-border bg-nx-panel2 p-3">
           <AnimationPresetLibrary onApply={(preset: AnimationPreset) => deliver(presetToClipKeyframes(preset, targetStart()), `Preset: ${preset.name}`, preset.duration)} />
@@ -1248,6 +1426,9 @@ function DockedSidePanel() {
                     ))}
                   </div>
                 </div>
+                <div className="border-t border-nx-border pt-2.5">
+                  <FrameStrip {...frameStripPropsFor(target)} />
+                </div>
               </>
             )}
             {bgClip && (
@@ -1262,7 +1443,7 @@ function DockedSidePanel() {
               </div>
             )}
             <div className="border-t border-nx-border pt-2.5">
-              <div className="font-semibold text-[12px] mb-1.5">Animation presets <span className="text-nx-muted font-normal">(43 — apply to {target ? `"${target.name}"` : 'a new Character clip'})</span></div>
+              <div className="font-semibold text-[12px] mb-1.5">Animation presets <span className="text-nx-muted font-normal">({ALL_PRESETS.length} — apply to {target ? `"${target.name}"` : 'a new Character clip'})</span></div>
               <AnimationPresetLibrary onApply={(preset: AnimationPreset) => deliver(presetToClipKeyframes(preset, target ? target.start : playhead), `Preset: ${preset.name}`, preset.duration, target || undefined)} />
             </div>
             <div className="border-t border-nx-border pt-2.5 flex flex-col gap-3">

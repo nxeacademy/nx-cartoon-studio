@@ -96,6 +96,61 @@ facial system with automatic blinking, Bangla+English lip-sync — integrated pe
 src/features/animation/INTEGRATION.md using presetToClipKeyframes/tracksToClipKeyframes;
 its 138 tests are folded into the root `npm test` (154 total, all passing).
 
+### Phase 5 depth pass — 2D best-in-class ✅ (v0.5.0, 2026-12-03)
+- [x] **Visual rig/skeleton editor** (Animation Studio → "Rig / Skeleton Editor"):
+      the 21-bone skeleton is drawn over the REAL selected character art;
+      joints drag to pose (single-bone IK in `rig.ts`), bone-rotation sliders
+      beside it, and releasing a drag writes a COMPLETE editable pose keyframe
+      onto the clip at the playhead (absolute times, undo-covered). Presets
+      pose the visual rig too — it always shows the clip's sampled pose.
+      Honest limit, stated in the UI: flat PNG art cannot bend its limbs —
+      the preview sprite follows the body-level bones (root/torso lean/head
+      tilt via `bodyPoseTransform`); the full limb pose lives in the
+      keyframes and is drawn exactly by the skeleton/stick previews.
+- [x] **Frame-by-frame tools**: frame strip (project fps) for the selected
+      character clip in the Rig Studio AND the docked Animation panel —
+      click/drag scrubbing, gold keyframe stamps, "+ Pose keyframe @
+      playhead", "Delete stamp", per-segment easing picker (all 6 easings)
+      applied at the playhead stamp; gold keyframe markers now render on
+      timeline character clips; onion-skin toggle ghosts the previous/next
+      keyframed poses in the preview (30%/18% opacity, desaturated).
+- [x] **PixiJS 2D preview stage** (`src/renderer/PixiCharacterStage.tsx`,
+      pixi.js 8.23): character layers render on a real WebGL Pixi canvas
+      inside the editor preview — per-frame sampled transforms + rig-pose
+      body transform, selection ring, playback-rate updates. Video/image/
+      text layers stay DOM. ANY WebGL/texture failure falls the whole
+      character layer back to the DOM renderer (state exposed as
+      `data-pixi-stage` = loading/ready/fallback). Verified live in QA
+      (state=ready, pose pixel-diff between frames, zero console errors).
+      NOT yet verified inside packaged Electron on Windows (file:// texture
+      loading) — the DOM fallback guarantees correctness there; flagged
+      for the Phase 10 Windows pass.
+- [x] **Preset audit + expansion**: all 43 presets sampled programmatically.
+      Walk/run/dance leg-arm alternation verified exact (|L+R| max 0.0).
+      ONE bug found & fixed: swimming's torso sine carried offset 90 on top
+      of root rotation 90 → sampled torso at 180° (figure folded in half);
+      offset removed. 8 new presets (bow, cheer, wave-both, shrug, beckon,
+      yawn, salute, tiptoe) → **51 total**; UI counts are computed from
+      `ALL_PRESETS.length` so they cannot drift from reality.
+- [x] **Stronger lip-sync**: built-in pronunciation dictionary (~72 EN +
+      ~44 BN common words → viseme sequences, `lipsync/dictionary.ts`);
+      text path is now word-level — dictionary hit wins, miss falls back to
+      the existing grapheme rules; Bangla punctuation pauses unchanged
+      (মা deliberately stays grapheme-ruled, locked by the pre-existing
+      spec test). LipSyncPanel shows a per-clip VISEME TRACK: mouth-shape
+      glyphs along the dialogue + the dictionary-matched word list.
+- [x] **Bug fixed en route**: `splitClip` treated keyframe times as
+      clip-local while everything else uses ABSOLUTE times — splitting a
+      keyframed clip corrupted its keyframes. Fixed + regression test.
+- [x] QA per the standing rule: dev rounds found (1) pose keyframes landed
+      on a duplicate clip (harness selector), (2) Pixi canvas painted
+      UNDER the background image (z-order) — fixed with explicit layer
+      z-indices (bg 0 < Pixi/DOM chars 2 < onion 3 < hit-area 4 < text 5),
+      (3) Pixi drag hit-area had zero width — fixed with aspect-ratio box.
+      Final state: 268/268 tests, TS build clean, 3 export verifiers green,
+      driven QA (qa5.js) all-pass with 0 console errors, 4 screenshots
+      reviewed — two consecutive clean cycles on the final tree.
+
 ## Phase 6 — NVIDIA AI (full) 🔶 partial
 Done: key management, model/base-URL config, connection test, scene-plan generation.
 Todo: per-task model configs, usage/token history, streaming, model discovery UI.
